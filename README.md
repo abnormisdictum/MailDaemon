@@ -25,11 +25,12 @@ curl -O https://raw.githubusercontent.com/abnormisdictum/maildaemon/main/docker-
 curl -o .env https://raw.githubusercontent.com/abnormisdictum/maildaemon/main/.env.example
 # edit .env and set both passwords (openssl rand -base64 32)
 docker compose up -d
-curl http://127.0.0.1:8080/readyz
+curl http://127.0.0.1:5141/readyz
 ```
 
-Requires Docker Compose 2.23.1 or newer. The service binds to
-`127.0.0.1:8080`; put a TLS reverse proxy in front of it to expose it.
+Requires Docker Compose 2.23.1 or newer. The app listens on port 5141 on all
+interfaces, so it is reachable from the LAN. Put a TLS reverse proxy in front
+of it before exposing it beyond the LAN.
 
 The database init step runs only on the first start with an empty volume. If
 it failed, for example because a password was missing, fix `.env` and recreate
@@ -44,8 +45,7 @@ data.
 | User | 65532 (non-root) | postgres (the entrypoint drops root) |
 | Capabilities | none | only those the entrypoint needs to drop privileges |
 | Credentials | DB password as a secret file only | superuser + app role password (init only) |
-| Network | internal backend + outbound egress | internal backend only, no internet |
-| Published ports | 127.0.0.1:8080 | none |
+| Published ports | 5141 (all interfaces) | none |
 
 ## Bootstrap settings
 

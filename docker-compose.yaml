@@ -4,8 +4,8 @@
 #   docker compose up -d
 #
 # Every value lives in .env; this file holds none. Requires Docker Compose
-# 2.23.1 or newer (inline configs). The app listens on 127.0.0.1:8080 only;
-# put a TLS reverse proxy in front of it to expose it.
+# 2.23.1 or newer (inline configs). The app is reachable from the LAN on port
+# 5141. The database publishes no port, so only the app can reach it.
 #
 # No read_only: Compose copies inline configs and env-sourced secrets into the
 # container, which it refuses for read-only services. Both containers still run
@@ -26,12 +26,11 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8080:8080"
+      - "5141:8080"
     secrets:
       - maildaemon_db_password # the app's only credential
     volumes:
       - app-data:/data
-    networks: [backend, egress] # egress: outbound IMAP/SMTP/LocalAI
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging: *logging
@@ -45,7 +44,6 @@ services:
         target: /docker-entrypoint-initdb.d/10-maildaemon.sh
     volumes:
       - db-data:/var/lib/postgresql
-    networks: [backend] # internal only: no internet, no published port
     shm_size: 128m
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID] # entrypoint drops to the postgres user
@@ -57,11 +55,6 @@ services:
       retries: 5
       start_period: 30s
     logging: *logging
-
-networks:
-  backend:
-    internal: true
-  egress: {}
 
 volumes:
   app-data:
