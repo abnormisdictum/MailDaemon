@@ -1,0 +1,5 @@
+.env
+/maildaemon
+/dist/
+*.test
+*.out

@@ -1,0 +1,87 @@
+# MailDaemon: minimal, hardened deployment.
+#
+#   cp .env.example .env    # then set both passwords
+#   docker compose up -d
+#
+# Every value lives in .env; this file holds none. Requires Docker Compose
+# 2.23.1 or newer (inline configs). The app listens on 127.0.0.1:8080 only;
+# put a TLS reverse proxy in front of it to expose it.
+name: maildaemon
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    image: ghcr.io/abnormisdictum/maildaemon:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    secrets:
+      - maildaemon_db_password # the app's only credential
+    volumes:
+      - app-data:/data
+    networks: [backend, egress] # egress: outbound IMAP/SMTP/LocalAI
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  db:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    env_file: .env
+    configs:
+      - source: db-init
+        target: /docker-entrypoint-initdb.d/10-maildaemon.sh
+    volumes:
+      - db-data:/var/lib/postgresql
+    networks: [backend] # internal only: no internet, no published port
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql]
+    shm_size: 128m
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID] # entrypoint drops to the postgres user
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+
+networks:
+  backend:
+    internal: true
+  egress: {}
+
+volumes:
+  app-data:
+  db-data:
+
+secrets:
+  maildaemon_db_password:
+    environment: MAILDAEMON_DB_PASSWORD
+
+configs:
+  # Runs once, when the database volume is empty. Creates a restricted role
+  # and database for the app, so the app never holds superuser credentials.
+  db-init:
+    content: |
+      : "$${MAILDAEMON_DB_PASSWORD:?MAILDAEMON_DB_PASSWORD must be set in .env}"
+      psql -v ON_ERROR_STOP=1 --username "$$POSTGRES_USER" --dbname "$$POSTGRES_DB" \
+           -v pw="$$MAILDAEMON_DB_PASSWORD" <<'SQL'
+      CREATE ROLE maildaemon LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD :'pw';
+      CREATE DATABASE maildaemon OWNER maildaemon;
+      REVOKE ALL ON DATABASE maildaemon FROM PUBLIC;
+      \connect maildaemon
+      CREATE EXTENSION IF NOT EXISTS vector;
+      SQL
