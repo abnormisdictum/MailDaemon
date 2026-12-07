@@ -6,6 +6,10 @@
 # Every value lives in .env; this file holds none. Requires Docker Compose
 # 2.23.1 or newer (inline configs). The app listens on 127.0.0.1:8080 only;
 # put a TLS reverse proxy in front of it to expose it.
+#
+# No read_only: Compose copies inline configs and env-sourced secrets into the
+# container, which it refuses for read-only services. Both containers still run
+# as non-root users that cannot write to system paths, with no-new-privileges.
 name: maildaemon
 
 x-logging: &logging
@@ -28,8 +32,6 @@ services:
     volumes:
       - app-data:/data
     networks: [backend, egress] # egress: outbound IMAP/SMTP/LocalAI
-    read_only: true
-    tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging: *logging
@@ -44,8 +46,6 @@ services:
     volumes:
       - db-data:/var/lib/postgresql
     networks: [backend] # internal only: no internet, no published port
-    read_only: true
-    tmpfs: [/tmp, /var/run/postgresql]
     shm_size: 128m
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID] # entrypoint drops to the postgres user

@@ -10,8 +10,8 @@ interface, and plugins plus a LocalAI assistant integration extend it.
 ## Principles
 
 - **KISS:** one static binary and one database. No Redis, no search cluster.
-- **Least privilege:** the app runs as a non-root user on a read-only
-  filesystem with no Linux capabilities. It holds only a restricted database
+- **Least privilege:** the app runs as a non-root user with no Linux
+  capabilities. It holds only a restricted database
   role, never the Postgres superuser.
 - **Configured through the UI:** you edit no config files. A handful of
   bootstrap values (the database connection) come from `.env` or Docker
@@ -42,7 +42,6 @@ data.
 |---|---|---|
 | Image | distroless static, no shell | pgvector/pgvector (Postgres 18) |
 | User | 65532 (non-root) | postgres (the entrypoint drops root) |
-| Root filesystem | read-only | read-only |
 | Capabilities | none | only those the entrypoint needs to drop privileges |
 | Credentials | DB password as a secret file only | superuser + app role password (init only) |
 | Network | internal backend + outbound egress | internal backend only, no internet |
