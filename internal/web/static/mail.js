@@ -1,0 +1,494 @@
+// Mail: accounts, folders, message list, reader and compose.
+// Mail is shown as plain text only: HTML is never rendered, which blocks
+// tracking images, scripts and phishing layouts.
+import {
+  h, api, ApiError, toast, field, bindForm, formError, openDialog, confirmAction,
+  fmtDateTime, fmtAgo,
+} from "./lib.js";
+
+const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
+
+export function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+const fmtShort = (s) => {
+  const d = new Date(s);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  return d.toLocaleDateString(undefined, { dateStyle: "medium" });
+};
+
+const ROLE_ORDER = { inbox: 0, drafts: 1, sent: 2, archive: 3, junk: 4, trash: 5, "": 6 };
+
+export async function mailView(main) {
+  const st = {
+    accounts: [], mailboxes: [], mailbox: null, q: "",
+    messages: [], next: "", open: null, timer: null,
+  };
+  const sidebar = h("aside", { class: "mail-side", "aria-label": "Folders" });
+  const listPane = h("section", { class: "mail-list", "aria-label": "Messages" });
+  const reader = h("section", { class: "mail-reader", "aria-label": "Message" });
+  const layout = h("div", { class: "mail" }, sidebar, listPane, reader);
+  main.classList.add("wide");
+  main.append(layout);
+
+  async function loadSidebar() {
+    [st.accounts, st.mailboxes] = await Promise.all([api("GET", "/mail/accounts"), api("GET", "/mail/mailboxes")]);
+    if (st.mailbox === null) {
+      const inbox = st.mailboxes.find((m) => m.role === "inbox");
+      st.mailbox = inbox ? inbox.id : "";
+    }
+    drawSidebar();
+  }
+
+  // ---- sidebar ----
+
+  function syncStatus(a) {
+    if (a.sync_requested) return h("span", { class: "muted small" }, "Syncing…");
+    if (a.last_sync_error) {
+      const warnOnly = a.last_sync_error.startsWith("Skipped");
+      return h("span", { class: "small " + (warnOnly ? "warn-text" : "bad-text"), title: a.last_sync_error },
+        warnOnly ? a.last_sync_error : "Sync failed: " + a.last_sync_error);
+    }
+    if (!a.sync_enabled) return h("span", { class: "muted small" }, "Automatic sync is off");
+    return h("span", { class: "muted small" }, a.last_sync_ok_at ? `Synced ${fmtAgo(a.last_sync_ok_at)}` : "Waiting for first sync");
+  }
+
+  function folderLink(id, name, unread, title) {
+    return h("button", {
+      type: "button", class: "folder" + (st.mailbox === id ? " active" : ""), title: title || name,
+      "aria-current": st.mailbox === id ? "true" : null,
+      onclick: () => { st.mailbox = id; st.q = ""; drawSidebar(); loadList(); },
+    }, h("span", { class: "folder-name" }, name), unread ? h("span", { class: "count" }, String(unread)) : null);
+  }
+
+  function drawSidebar() {
+    const totalUnread = st.mailboxes.reduce((n, m) => n + m.unseen, 0);
+    sidebar.replaceChildren(
+      h("button", { class: "primary block", onclick: () => compose({}), disabled: !st.accounts.length }, "Compose"),
+      h("nav", { class: "folders" },
+        st.accounts.length ? folderLink("", "All mail", totalUnread, "Every folder of every account") : null,
+        st.accounts.map((a) => h("div", { class: "account" },
+          h("div", { class: "account-head" },
+            h("span", { class: "account-name", title: a.email }, a.name),
+            h("button", { class: "ghost small", title: "Download new mail now", onclick: () => syncNow(a) }, "Sync"),
+            h("button", { class: "ghost small", title: "Edit account settings", onclick: () => accountDialog(a) }, "Edit")),
+          syncStatus(a),
+          st.mailboxes.filter((m) => m.account_id === a.id)
+            .sort((x, y) => (ROLE_ORDER[x.role] ?? 6) - (ROLE_ORDER[y.role] ?? 6) || x.name.localeCompare(y.name))
+            .map((m) => folderLink(m.id, m.role === "inbox" ? "Inbox" : m.name, m.unseen,
+              m.local ? "Copies of messages sent from MailDaemon" : m.name))))),
+      h("button", { class: "block", onclick: () => accountDialog(null) }, "Add account"));
+  }
+
+  async function syncNow(a) {
+    await api("POST", `/mail/accounts/${a.id}/sync`);
+    a.sync_requested = true;
+    drawSidebar();
+    toast(`Checking ${a.name} for new mail…`);
+    poll(5000);
+  }
+
+  // Refresh folders and the list in the background, without disturbing the reader.
+  function poll(delay = 30000) {
+    clearTimeout(st.timer);
+    st.timer = setTimeout(async () => {
+      if (!main.isConnected) return;
+      try {
+        const before = JSON.stringify(st.mailboxes.map((m) => [m.id, m.total]));
+        await loadSidebar();
+        if (JSON.stringify(st.mailboxes.map((m) => [m.id, m.total])) !== before) await loadList(true);
+      } catch { /* try again next time */ }
+      poll(st.accounts.some((a) => a.sync_requested) ? 5000 : 30000);
+    }, delay);
+  }
+
+  // ---- message list ----
+
+  const search = h("input", { type: "search", placeholder: "Search subject, sender or text", "aria-label": "Search mail" });
+  let searchTimer;
+  search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { st.q = search.value.trim(); loadList(); }, 300);
+  });
+  const rows = h("div", { class: "rows" });
+  const more = h("div", { class: "more" });
+
+  async function loadList(keep = false) {
+    const params = new URLSearchParams({ mailbox: st.mailbox || "", q: st.q });
+    const r = await api("GET", `/mail/messages?${params}`);
+    st.messages = r.messages;
+    st.next = r.next;
+    if (!keep) rows.scrollTop = 0;
+    drawList();
+  }
+
+  async function loadMore() {
+    const params = new URLSearchParams({ mailbox: st.mailbox || "", q: st.q, before: st.next });
+    const r = await api("GET", `/mail/messages?${params}`);
+    st.messages = st.messages.concat(r.messages);
+    st.next = r.next;
+    drawList();
+  }
+
+  function drawList() {
+    if (!st.accounts.length) {
+      listPane.replaceChildren(h("div", { class: "empty" },
+        h("h2", null, "Add your first mail account"),
+        h("p", null, "MailDaemon downloads mail from your existing accounts over IMAP or POP3 and sends through their SMTP server. Nothing is deleted on the server."),
+        h("button", { class: "primary", onclick: () => accountDialog(null) }, "Add account")));
+      reader.replaceChildren();
+      layout.classList.remove("reading");
+      return;
+    }
+    if (!listPane.contains(search)) listPane.replaceChildren(h("div", { class: "list-tools" }, search), rows, more);
+    rows.replaceChildren(...(st.messages.length ? st.messages.map((m) => h("button", {
+      type: "button",
+      class: "row" + (m.seen ? "" : " unseen") + (st.open && st.open.id === m.id ? " active" : ""),
+      onclick: () => openMessage(m.id),
+    },
+      h("div", { class: "row-top" },
+        h("span", { class: "row-from" }, m.from_name || m.from_address || "(no sender)"),
+        h("span", { class: "row-date" }, fmtShort(m.date))),
+      h("div", { class: "row-subject" }, m.subject || "(no subject)", m.has_attachments ? badge("Attachment") : null),
+      h("div", { class: "row-snippet" }, m.snippet))) : [h("p", { class: "muted empty-list" },
+        st.q ? "No messages match the search." : "No messages in this folder yet.")]));
+    more.replaceChildren(st.next ? h("button", { class: "block", onclick: loadMore }, "Load older messages") : "");
+  }
+
+  // ---- reader ----
+
+  async function openMessage(id) {
+    const m = await api("GET", `/mail/messages/${id}`);
+    st.open = m;
+    layout.classList.add("reading");
+    if (!m.seen) {
+      api("PATCH", `/mail/messages/${id}`, { seen: true }).catch(() => {});
+      m.seen = true;
+      const row = st.messages.find((x) => x.id === id);
+      if (row) row.seen = true;
+      const mb = st.mailboxes.find((x) => x.id === m.mailbox_id);
+      if (mb && mb.unseen > 0) mb.unseen--;
+      drawSidebar();
+    }
+    drawList();
+    drawReader(m);
+  }
+
+  function addrs(m, field) {
+    return m.addresses?.filter((a) => a.field === field)
+      .map((a) => a.name && a.address ? `${a.name} <${a.address}>` : a.name || a.address).join(", ");
+  }
+
+  function drawReader(m) {
+    const rootHeaders = (m.headers || []).filter((x) => x.part_path === "");
+    const attachments = (m.parts || []).filter((p) => !p.multipart && p.path !== "" &&
+      (p.disposition === "attachment" || p.filename || !p.content_type.startsWith("text/")));
+    const hasHTML = (m.parts || []).some((p) => p.content_type === "text/html");
+    const account = st.accounts.find((a) => a.id === m.account_id);
+    const folder = st.mailboxes.find((x) => x.id === m.mailbox_id);
+    const line = (label, value) => value ? h("div", { class: "hdr-line" }, h("span", { class: "muted" }, label), h("span", null, value)) : null;
+
+    reader.replaceChildren(
+      h("div", { class: "reader-tools" },
+        h("button", { class: "small back", onclick: () => { layout.classList.remove("reading"); st.open = null; drawList(); } }, "← Back"),
+        h("button", { class: "small", onclick: () => compose(replyDraft(m, false)) }, "Reply"),
+        h("button", { class: "small", onclick: () => compose(replyDraft(m, true)) }, "Reply all"),
+        h("button", { class: "small", onclick: () => forward(m) }, "Forward"),
+        h("button", { class: "small", onclick: async () => {
+          await api("PATCH", `/mail/messages/${m.id}`, { seen: false });
+          const row = st.messages.find((x) => x.id === m.id);
+          if (row) row.seen = false;
+          if (folder) folder.unseen++;
+          drawSidebar(); drawList();
+          toast("Marked as unread.");
+        } }, "Mark unread"),
+        h("a", { class: "btn small", href: `/api/v1/mail/messages/${m.id}/raw`, download: "" }, "Download original")),
+      h("article", { class: "message" },
+        h("h2", { class: "msg-subject" }, m.subject || "(no subject)"),
+        h("div", { class: "hdrs" },
+          line("From", addrs(m, "from") || m.from_address),
+          line("Reply-To", addrs(m, "reply-to")),
+          line("To", addrs(m, "to")),
+          line("Cc", addrs(m, "cc")),
+          line("Date", fmtDateTime(m.header_date || m.date)),
+          line("Folder", [account?.name, folder && (folder.role === "inbox" ? "Inbox" : folder.name)].filter(Boolean).join(" / "))),
+        m.parse_errors?.length ? h("details", { class: "banner" },
+          h("summary", null, `This message is malformed in ${m.parse_errors.length} place(s). Nothing was lost: the original is stored and can be downloaded.`),
+          h("ul", null, m.parse_errors.map((e) => h("li", null, e)))) : null,
+        h("pre", { class: "mail-body" }, m.text_body || "(This message has no text.)"),
+        hasHTML ? h("p", { class: "muted small" }, "Shown as plain text. The HTML version is not displayed, which blocks tracking images and scripts. It is stored and included in the original.") : null,
+        attachments.length ? h("div", { class: "attachments" },
+          h("h3", { class: "subhead" }, `Attachments (${attachments.length})`),
+          attachments.map((p) => h("div", { class: "attachment" },
+            h("div", null, h("div", { class: "cell-main" }, p.filename || `Part ${p.path}`),
+              h("div", { class: "cell-sub" }, `${p.content_type} · ${fmtSize(p.content_size)}`)),
+            h("a", { class: "btn small", href: `/api/v1/mail/parts/${p.id}/content`, download: "" }, "Download")))) : null,
+        h("details", { class: "details" },
+          h("summary", null, `All headers (${rootHeaders.length})`),
+          h("table", { class: "kv" }, h("tbody", null, rootHeaders.map((x) =>
+            h("tr", null, h("th", { scope: "row" }, x.name), h("td", null, x.value)))))),
+        h("details", { class: "details" },
+          h("summary", null, `Structure (${(m.parts || []).length} parts, ${fmtSize(m.size)})`),
+          h("table", { class: "kv" }, h("tbody", null, (m.parts || []).map((p) => h("tr", null,
+            h("th", { scope: "row" }, p.path || "message"),
+            h("td", null, [p.content_type, p.charset && `charset ${p.charset}`, p.transfer_encoding,
+              p.disposition, p.filename, !p.multipart && fmtSize(p.content_size)].filter(Boolean).join(" · "),
+              p.errors?.length ? h("div", { class: "bad-text small" }, p.errors.join("; ")) : null))))))));
+  }
+
+  // ---- compose ----
+
+  function quote(m) {
+    const who = m.from_name || m.from_address;
+    return `\n\nOn ${fmtDateTime(m.header_date || m.date)}, ${who} wrote:\n` +
+      (m.text_body || "").split("\n").map((l) => "> " + l).join("\n");
+  }
+
+  function replyDraft(m, all) {
+    const own = new Set(st.accounts.map((a) => a.email.toLowerCase()));
+    const pick = (f) => m.addresses.filter((a) => a.field === f && a.address);
+    const fmt = (a) => a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address;
+    const replyTo = pick("reply-to").length ? pick("reply-to") : pick("from");
+    let to = replyTo, cc = [];
+    if (all) {
+      to = [...replyTo, ...pick("to")].filter((a) => !own.has(a.address.toLowerCase()));
+      cc = pick("cc").filter((a) => !own.has(a.address.toLowerCase()));
+    }
+    const subj = m.subject || "";
+    return {
+      account_id: m.account_id,
+      to: [...new Map(to.map((a) => [a.address.toLowerCase(), fmt(a)])).values()].join(", "),
+      cc: cc.map(fmt).join(", "),
+      subject: /^re:/i.test(subj) ? subj : `Re: ${subj}`,
+      body: quote(m),
+      in_reply_to: m.message_id,
+      references: [m.references, m.message_id].filter(Boolean).join(" "),
+    };
+  }
+
+  async function forward(m) {
+    const atts = (m.parts || []).filter((p) => !p.multipart && p.path !== "" &&
+      (p.disposition === "attachment" || p.filename));
+    const files = [];
+    for (const p of atts) {
+      const res = await fetch(`/api/v1/mail/parts/${p.id}/content`, { credentials: "same-origin" });
+      if (!res.ok) continue;
+      files.push({ filename: p.filename || `part-${p.path}`, content_type: p.content_type, data: await toBase64(await res.blob()) });
+    }
+    const subj = m.subject || "";
+    compose({
+      account_id: m.account_id,
+      subject: /^fwd?:/i.test(subj) ? subj : `Fwd: ${subj}`,
+      body: `\n\n---------- Forwarded message ----------\nFrom: ${addrs(m, "from") || m.from_address}\n` +
+        `Date: ${fmtDateTime(m.header_date || m.date)}\nSubject: ${subj}\nTo: ${addrs(m, "to")}\n\n${m.text_body || ""}`,
+      attachments: files,
+    });
+  }
+
+  function toBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).split(",", 2)[1] || "");
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function compose(draft) {
+    const attachments = [...(draft.attachments || [])];
+    openDialog(draft.in_reply_to ? "Reply" : "New message", (close) => {
+      const attList = h("div", { class: "att-list" });
+      const drawAtts = () => attList.replaceChildren(...attachments.map((a, i) => h("span", { class: "badge" },
+        `${a.filename} (${fmtSize(Math.floor(a.data.length * 3 / 4))}) `,
+        h("button", { type: "button", class: "ghost small", "aria-label": `Remove ${a.filename}`,
+          onclick: () => { attachments.splice(i, 1); drawAtts(); } }, "✕"))));
+      const fileInput = h("input", { type: "file", multiple: true, class: "visually-hidden", id: "compose-files" });
+      fileInput.addEventListener("change", async () => {
+        for (const f of fileInput.files) {
+          attachments.push({ filename: f.name, content_type: f.type, data: await toBase64(f) });
+        }
+        fileInput.value = "";
+        drawAtts();
+      });
+      const body = h("textarea", { name: "body", rows: "12", class: "compose-body", "aria-label": "Message text" });
+      body.value = draft.body || "";
+      const form = h("form", null,
+        formError(),
+        field({ label: "From", name: "account_id", type: "select", value: draft.account_id || st.accounts[0]?.id,
+          options: st.accounts.map((a) => [a.id, `${a.sender_name ? a.sender_name + " " : ""}<${a.email}> (${a.name})`]) }),
+        field({ label: "To", name: "to", value: draft.to, required: false, placeholder: "name@example.com, other@example.com" }),
+        h("div", { class: "grid-2" },
+          field({ label: "Cc", name: "cc", value: draft.cc }),
+          field({ label: "Bcc", name: "bcc", value: draft.bcc, help: "Bcc recipients are hidden from everyone else." })),
+        field({ label: "Subject", name: "subject", value: draft.subject, maxlength: 900 }),
+        h("div", { class: "field" }, body, h("span", { class: "error" })),
+        h("div", { class: "toolbar mb" },
+          h("label", { for: "compose-files", class: "btn small" }, "Attach files"), fileInput,
+          h("span", { class: "muted small" }, "Up to 25 MB in total."), attList),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Discard"),
+          h("button", { type: "submit", class: "primary", "data-busy": "Sending…" }, "Send")));
+      drawAtts();
+      setTimeout(() => (draft.to ? body : form.elements.to).focus(), 0);
+      return bindForm(form, async (v) => {
+        const r = await api("POST", "/mail/send", {
+          account_id: v.account_id, to: v.to, cc: v.cc, bcc: v.bcc, subject: v.subject, body: body.value,
+          in_reply_to: draft.in_reply_to || "", references: draft.references || "", attachments,
+        });
+        close();
+        toast(r.warning || "Message sent. A copy is in “Sent from MailDaemon”.");
+        await loadSidebar();
+        await loadList(true);
+      });
+    }, "wide");
+  }
+
+  // ---- account settings ----
+
+  const PORTS = { imap: { tls: 993, starttls: 143, none: 143 }, pop3: { tls: 995, starttls: 110, none: 110 }, smtp: { tls: 465, starttls: 587, none: 25 } };
+  const SECURITY = [["tls", "SSL/TLS (recommended)"], ["starttls", "STARTTLS"], ["none", "None (no encryption)"]];
+
+  function accountDialog(a) {
+    const isNew = !a;
+    openDialog(isNew ? "Add mail account" : `Edit ${a.name}`, (close) => {
+      const same = isNew || (a.smtp_username === a.in_username);
+      const pwHelp = isNew ? "Some providers, such as Gmail, require an app password instead of your normal password."
+        : "Stored encrypted. Leave empty to keep it.";
+      const form = h("form", null,
+        formError(),
+        h("div", { class: "grid-2" },
+          field({ label: "Account name", name: "name", required: true, value: a?.name || "", maxlength: 100,
+            help: "Shown in the folder list, for example Work or Personal." }),
+          field({ label: "Email address", name: "email", type: "email", required: true, value: a?.email || "" })),
+        field({ label: "Your name", name: "sender_name", value: a?.sender_name || "", maxlength: 100,
+          help: "Shown to recipients of messages you send." }),
+
+        h("h3", { class: "subhead" }, "Incoming mail"),
+        h("div", { class: "grid-2" },
+          field({ label: "Protocol", name: "in_protocol", type: "select", value: a?.in_protocol || "imap",
+            options: [["imap", "IMAP: download every folder"], ["pop3", "POP3: download the inbox only"]] }),
+          field({ label: "Security", name: "in_security", type: "select", value: a?.in_security || "tls", options: SECURITY })),
+        h("div", { class: "grid-2" },
+          field({ label: "Server", name: "in_host", required: true, value: a?.in_host || "", placeholder: "imap.example.com" }),
+          field({ label: "Port", name: "in_port", type: "number", required: true, min: 1, max: 65535, value: a?.in_port || 993 })),
+        h("div", { class: "grid-2" },
+          field({ label: "Username", name: "in_username", required: true, value: a?.in_username || "", autocomplete: "off",
+            help: "Usually your full email address." }),
+          field({ label: "Password", name: "in_password", type: "password", required: isNew, autocomplete: "new-password",
+            placeholder: isNew ? "" : "Stored", help: pwHelp })),
+
+        h("h3", { class: "subhead" }, "Outgoing mail (SMTP)"),
+        h("div", { class: "grid-2" },
+          field({ label: "Server", name: "smtp_host", required: true, value: a?.smtp_host || "", placeholder: "smtp.example.com" }),
+          field({ label: "Security", name: "smtp_security", type: "select", value: a?.smtp_security || "tls", options: SECURITY })),
+        h("div", { class: "grid-2" },
+          field({ label: "Port", name: "smtp_port", type: "number", required: true, min: 1, max: 65535, value: a?.smtp_port || 465 }),
+          h("div")),
+        field({ label: "Use the same username and password as for incoming mail", name: "smtp_same", type: "checkbox", value: same }),
+        h("div", { class: "grid-2 smtp-cred" },
+          field({ label: "SMTP username", name: "smtp_username", value: a?.smtp_username || "", autocomplete: "off",
+            help: "Leave empty if the server needs no sign-in." }),
+          field({ label: "SMTP password", name: "smtp_password", type: "password", autocomplete: "new-password",
+            placeholder: isNew ? "" : "Stored", help: isNew ? null : "Leave empty to keep it." })),
+
+        h("h3", { class: "subhead" }, "Sync"),
+        h("div", { class: "grid-2" },
+          field({ label: "Check for new mail every (minutes)", name: "sync_interval_minutes", type: "number", required: true,
+            min: 1, max: 1440, value: a?.sync_interval_minutes || 5 }),
+          field({ label: "Check automatically", name: "sync_enabled", type: "checkbox", value: a ? a.sync_enabled : true,
+            help: "When off, mail is downloaded only when you press Sync." })),
+        h("p", { class: "muted small mb" }, "MailDaemon only reads from the server: messages stay unread there and are never deleted."),
+        h("div", { class: "test-results", role: "status" }),
+        h("div", { class: "form-actions" },
+          !isNew ? h("button", { type: "button", class: "danger", onclick: () => removeAccount(a, close) }, "Remove account") : null,
+          h("span", { class: "spacer" }),
+          h("button", { type: "button", onclick: () => test(form, a) }, "Test connection"),
+          h("button", { type: "submit", class: "primary" }, isNew ? "Add account" : "Save changes")));
+
+      const el = form.elements;
+      const sameBox = el.smtp_same;
+      const creds = form.querySelector(".smtp-cred");
+      const syncSame = () => { creds.hidden = sameBox.checked; };
+      sameBox.addEventListener("change", syncSame);
+      syncSame();
+      const setPort = (proto, secName, portName) => { el[portName].value = PORTS[proto][el[secName].value]; };
+      el.in_protocol.addEventListener("change", () => setPort(el.in_protocol.value, "in_security", "in_port"));
+      el.in_security.addEventListener("change", () => setPort(el.in_protocol.value, "in_security", "in_port"));
+      el.smtp_security.addEventListener("change", () => setPort("smtp", "smtp_security", "smtp_port"));
+      if (isNew) {
+        el.email.addEventListener("change", () => {
+          const email = el.email.value.trim();
+          const domain = email.split("@")[1];
+          if (!el.in_username.value) el.in_username.value = email;
+          if (domain && !el.in_host.value) el.in_host.value = `${el.in_protocol.value}.${domain}`;
+          if (domain && !el.smtp_host.value) el.smtp_host.value = `smtp.${domain}`;
+          if (!el.name.value && domain) el.name.value = domain;
+        });
+      }
+      return bindForm(form, async () => {
+        const body = payload(form, a);
+        const saved = isNew ? await api("POST", "/mail/accounts", body) : await api("PUT", `/mail/accounts/${a.id}`, body);
+        close();
+        toast(isNew ? `${saved.name} was added. Downloading mail in the background.` : "Account saved. Checking for new mail.");
+        await loadSidebar();
+        await loadList();
+        poll(5000);
+      });
+    }, "wide");
+  }
+
+  function payload(form, a) {
+    const el = form.elements;
+    const same = el.smtp_same.checked;
+    return {
+      name: el.name.value, email: el.email.value, sender_name: el.sender_name.value,
+      in_protocol: el.in_protocol.value, in_host: el.in_host.value, in_port: Number(el.in_port.value),
+      in_security: el.in_security.value, in_username: el.in_username.value, in_password: el.in_password.value || null,
+      smtp_host: el.smtp_host.value, smtp_port: Number(el.smtp_port.value), smtp_security: el.smtp_security.value,
+      smtp_username: same ? el.in_username.value : el.smtp_username.value,
+      smtp_password: same ? (el.in_password.value || null) : (el.smtp_password.value || null),
+      sync_interval_minutes: Number(el.sync_interval_minutes.value), sync_enabled: el.sync_enabled.checked,
+      account_id: a ? a.id : undefined,
+    };
+  }
+
+  async function test(form, a) {
+    const out = form.querySelector(".test-results");
+    out.replaceChildren(h("p", { class: "muted small" }, "Connecting to both servers…"));
+    try {
+      const r = await api("POST", "/mail/accounts/test", payload(form, a));
+      const line = (label, c) => h("p", { class: "result " + (c.ok ? "ok" : "bad") }, `${label}: ${c.detail}`);
+      out.replaceChildren(line("Incoming", r.incoming), line("Outgoing", r.smtp));
+    } catch (err) {
+      out.replaceChildren(h("p", { class: "result bad" }, err.message));
+      if (err instanceof ApiError && err.field && form.elements[err.field]) form.elements[err.field].focus();
+    }
+  }
+
+  function removeAccount(a, closeEdit) {
+    confirmAction({
+      title: `Remove ${a.name}?`,
+      message: `Removes the account and every message downloaded from it from MailDaemon. Nothing is deleted on the mail server.`,
+      confirmLabel: "Remove account",
+      requireText: a.name,
+      action: async () => {
+        await api("DELETE", `/mail/accounts/${a.id}`);
+        closeEdit();
+        if (st.open && st.open.account_id === a.id) st.open = null;
+        st.mailbox = null;
+        toast(`${a.name} was removed.`);
+        await loadSidebar();
+        await loadList();
+      },
+    });
+  }
+
+  await loadSidebar();
+  await loadList();
+  poll();
+}

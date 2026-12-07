@@ -170,9 +170,10 @@ export function passwordsMatch(form, a, b) {
 
 // ---- dialogs ----
 
-// openDialog shows a modal. build(close) returns the body content.
-export function openDialog(title, build) {
-  const dlg = h("dialog", { "aria-label": title });
+// openDialog shows a modal. build(close) returns the body content; size
+// "wide" makes room for larger forms.
+export function openDialog(title, build, size = "") {
+  const dlg = h("dialog", { "aria-label": title, class: size });
   const close = () => dlg.close();
   dlg.append(
     h("div", { class: "dialog-head" }, h("h2", null, title),

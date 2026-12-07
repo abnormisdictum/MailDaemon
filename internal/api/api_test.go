@@ -21,6 +21,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -62,7 +63,8 @@ func testServer(t *testing.T) (*httptest.Server, string) {
 
 	sealer, _ := seal.New(make([]byte, 32))
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(log, st, &settings.Service{Sealer: sealer}, "test", http.NotFoundHandler())
+	set := &settings.Service{Sealer: sealer}
+	s := New(log, st, set, mailsync.New(log, st, set), "test", http.NotFoundHandler())
 	token, err := s.PrepareSetup(context.Background())
 	if err != nil || token == "" {
 		t.Fatalf("setup token: %q %v", token, err)

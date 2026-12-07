@@ -56,6 +56,12 @@ var Registry = []Def{
 	{Key: "auth.min_password_length", Scope: Platform, Group: "Security", Label: "Minimum password length",
 		Help: "Applies whenever a password is set or changed. Existing passwords keep working.",
 		Type: Int, Default: 12, Min: 8, Max: 128},
+	{Key: "mail.max_message_mb", Scope: Platform, Group: "Mail", Label: "Largest message to download (MB)",
+		Help: "Messages larger than this are not downloaded; the account then reports how many were skipped.",
+		Type: Int, Default: 50, Min: 1, Max: 500},
+	{Key: "mail.allow_private_hosts", Scope: Platform, Group: "Mail", Label: "Allow mail servers on private networks",
+		Help: "Lets users connect to mail servers at private addresses (10.x, 172.16-31.x, 192.168.x). Loopback and link-local addresses are always refused.",
+		Type: Bool, Default: false},
 	{Key: "ai.localai_url", Scope: Platform, Group: "AI", Label: "LocalAI URL",
 		Help: "Base URL of your LocalAI server, for example http://192.168.1.20:8080. Stored for the AI assistant, which is not available yet.",
 		Type: URL, Max: 2048},
@@ -158,6 +164,16 @@ func (s *Service) Secret(tx *store.Tx, scope Scope, tenantID, key string) (strin
 		return "", err
 	}
 	return s.Sealer.Open(sealed, string(scope)+":"+key)
+}
+
+// Bool returns a bool setting with its default applied.
+func (s *Service) Bool(tx *store.Tx, scope Scope, tenantID, key string) (bool, error) {
+	v, err := s.Values(tx, scope, tenantID)
+	if err != nil {
+		return false, err
+	}
+	b, _ := v[key].(bool)
+	return b, nil
 }
 
 // Int returns an int setting with its default applied.

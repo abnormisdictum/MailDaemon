@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/auth"
+	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
@@ -24,15 +25,16 @@ type Server struct {
 	version  string
 	web      http.Handler
 	limiter  *auth.Limiter
+	sync     *mailsync.Worker
 
 	setupMu    sync.Mutex
 	setupToken string // empty once setup is complete
 }
 
 // New creates the API server. web serves the embedded UI.
-func New(log *slog.Logger, st *store.Store, set *settings.Service, version string, web http.Handler) *Server {
+func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, version string, web http.Handler) *Server {
 	return &Server{
-		log: log, store: st, settings: set, version: version, web: web,
+		log: log, store: st, settings: set, version: version, web: web, sync: worker,
 		limiter: auth.NewLimiter(10, 15*time.Minute),
 	}
 }
@@ -111,6 +113,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/me/sessions", s.authed(anyUser, s.listSessions))
 	mux.HandleFunc("DELETE /api/v1/me/sessions/{id}", s.authed(anyUser, s.deleteSession))
 	mux.HandleFunc("POST /api/v1/me/sessions/revoke-others", s.authed(anyUser, s.revokeOtherSessions))
+
+	// Mail (each user's own accounts and messages).
+	mux.HandleFunc("GET /api/v1/mail/accounts", s.authed(anyUser, s.listAccounts))
+	mux.HandleFunc("POST /api/v1/mail/accounts", s.authed(anyUser, s.createAccount))
+	mux.HandleFunc("POST /api/v1/mail/accounts/test", s.authed(anyUser, s.testAccount))
+	mux.HandleFunc("PUT /api/v1/mail/accounts/{id}", s.authed(anyUser, s.updateAccount))
+	mux.HandleFunc("DELETE /api/v1/mail/accounts/{id}", s.authed(anyUser, s.deleteAccount))
+	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/sync", s.authed(anyUser, s.syncAccountNow))
+	mux.HandleFunc("GET /api/v1/mail/mailboxes", s.authed(anyUser, s.listMailboxes))
+	mux.HandleFunc("GET /api/v1/mail/messages", s.authed(anyUser, s.listMessages))
+	mux.HandleFunc("GET /api/v1/mail/messages/{id}", s.authed(anyUser, s.getMessage))
+	mux.HandleFunc("PATCH /api/v1/mail/messages/{id}", s.authed(anyUser, s.updateMessage))
+	mux.HandleFunc("GET /api/v1/mail/messages/{id}/raw", s.authed(anyUser, s.rawMessage))
+	mux.HandleFunc("GET /api/v1/mail/parts/{id}/content", s.authed(anyUser, s.partContent))
+	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.sendMessage))
 
 	// Organization (tenant) admins.
 	mux.HandleFunc("GET /api/v1/admin/users", s.authed(tenantAdmin, s.listUsers))

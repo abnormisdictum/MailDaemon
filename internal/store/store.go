@@ -31,14 +31,19 @@ var ErrConflict = errors.New("already exists")
 type Scope struct {
 	system   bool
 	tenantID string
+	userID   string
 }
 
 // SystemScope is platform-wide access. Use it only for platform-admin work,
 // login and session lookup.
 func SystemScope() Scope { return Scope{system: true} }
 
-// TenantScope limits access to one tenant's rows.
+// TenantScope limits access to one tenant's rows. It does not include any
+// user's mail.
 func TenantScope(id string) Scope { return Scope{tenantID: id} }
+
+// UserScope limits access to one user's mail.
+func UserScope(tenantID, userID string) Scope { return Scope{tenantID: tenantID, userID: userID} }
 
 // Store wraps the database handle.
 type Store struct{ db *sql.DB }
@@ -75,14 +80,17 @@ func (s *Store) Tx(ctx context.Context, scope Scope, fn func(*Tx) error) error {
 	defer tx.Rollback() //nolint:errcheck // no-op after commit
 
 	mode := "tenant"
-	if scope.system {
+	switch {
+	case scope.system:
 		mode = "system"
-	} else if scope.tenantID == "" {
-		return errors.New("store: tenant scope without tenant id")
+	case scope.tenantID == "":
+		return errors.New("store: scope without tenant id")
+	case scope.userID != "":
+		mode = "user"
 	}
 	if _, err := tx.ExecContext(ctx,
-		`SELECT set_config('app.scope', $1, true), set_config('app.tenant_id', $2, true)`,
-		mode, scope.tenantID); err != nil {
+		`SELECT set_config('app.scope', $1, true), set_config('app.tenant_id', $2, true), set_config('app.user_id', $3, true)`,
+		mode, scope.tenantID, scope.userID); err != nil {
 		return err
 	}
 	if err := fn(&Tx{tx: tx, ctx: ctx}); err != nil {

@@ -3,6 +3,7 @@ import {
   h, api, ApiError, setAuthErrorHandler, toast, field, bindForm, formError, passwordsMatch,
   openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme,
 } from "./lib.js";
+import { mailView } from "./mail.js";
 
 const state = { boot: null, me: null, minPw: 12, started: false };
 
@@ -107,7 +108,7 @@ function render() {
   }
   setTitle(route.title);
   const main = h("main", { id: "main" });
-  mount(h("div", null, topbar(routes, route), main));
+  mount(h("div", { class: route.path === "/mail" ? "layout-wide" : null }, topbar(routes, route), main));
   route.view(main).catch((err) => {
     if (err instanceof ApiError && (err.code === "unauthenticated" || err.code === "password_change_required")) return;
     main.replaceChildren(h("div", { class: "card" }, h("h2", null, "This page could not be loaded"),
@@ -281,16 +282,6 @@ function table(columns, rows, emptyText) {
 }
 
 const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
-
-// ---- mail ----
-
-async function mailView(main) {
-  main.append(
-    pageHead("Mail", null),
-    h("div", { class: "card empty" },
-      h("h2", null, "Mail is not available yet"),
-      h("p", null, "Connecting mail accounts and reading mail is the next feature being built. Your account and organization are ready for it.")));
-}
 
 // ---- account ----
 

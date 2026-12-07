@@ -4,8 +4,9 @@ A self-hosted, multi-tenant email server and archive written in Go. All mail
 lives in PostgreSQL, the system is configured through its REST API and admin
 interface, and plugins plus a LocalAI assistant integration extend it.
 
-> **Status:** early. Setup, sign-in, organizations, users, settings and the
-> activity log work. Mail accounts and syncing come next.
+> **Status:** early. Setup, sign-in, organizations, users, settings, the
+> activity log, and reading and sending mail through existing IMAP, POP3 and
+> SMTP accounts work.
 
 ## Principles
 
@@ -68,6 +69,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…` | Signed-in users |
 | Organization | `/admin/users…`, `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…`, `/platform/settings…`, `/platform/audit` | Platform administrators |
+| Mail | `/mail/accounts…`, `/mail/mailboxes`, `/mail/messages…`, `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
 
 Security measures:
 
@@ -83,6 +85,43 @@ Security measures:
   An integration test checks this in CI.
 - Secrets: values such as the LocalAI API key are encrypted with a master key
   stored in the app's data volume, outside the database.
+
+## Mail
+
+MailDaemon is a mail client. Each user adds their existing accounts:
+- **Downloading:** IMAP downloads every folder; POP3 downloads the inbox.
+- **Sending:** through each account's own SMTP server.
+- **Read-only:** IMAP folders are opened read-only and fetched with
+  `BODY.PEEK`, so messages stay unread on the server. POP3 never deletes.
+- **Deletions:** messages deleted on the server are kept in MailDaemon.
+- **Gmail:** "All Mail" is skipped because it only duplicates other folders.
+
+**Storage is lossless.** Each message's exact bytes are stored in
+`messages.raw`, and everything else is derived from them:
+
+| Table | Holds |
+|---|---|
+| `message_headers` | Every header field of every MIME part, in order, duplicates included. Each has the exact raw bytes (folding, invalid bytes and NULs intact), plus a decoded value for display and search. |
+| `message_parts` | Every MIME entity, with byte offsets into the raw message, all Content-Type and Content-Disposition parameters, preamble, epilogue, and the transfer-decoded content. Attachments are stored here. |
+| `message_addresses` | Parsed address headers. |
+| `messages` | Listing fields: subject, sender, date, snippet and text. |
+
+Anything malformed is recorded next to the data in `parse_errors` or
+`errors`, and the message is still stored. Nothing is rejected, and no part of
+a message can lack a column, because the raw bytes are always kept. The parser
+is fuzz-tested.
+
+**Privacy:**
+- Mail is visible only to its owner. Row-level security hides it from
+  organization and platform administrators too.
+- HTML mail is shown as plain text, so tracking images and scripts never load.
+- Downloads are always served as files, never rendered in the browser.
+
+**Limits and policy:**
+- Messages larger than *System settings → Largest message to download* are
+  skipped and reported on the account.
+- Connections to loopback and link-local addresses are always refused.
+  Private-network mail servers need *Allow mail servers on private networks*.
 
 ## Bootstrap settings
 

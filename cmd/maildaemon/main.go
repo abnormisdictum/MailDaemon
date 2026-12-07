@@ -18,6 +18,7 @@ import (
 
 	"github.com/abnormisdictum/maildaemon/internal/api"
 	"github.com/abnormisdictum/maildaemon/internal/config"
+	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -81,7 +82,10 @@ func serve() int {
 		return 1
 	}
 
-	apiServer := api.New(log, st, &settings.Service{Sealer: sealer}, version, web.Handler())
+	set := &settings.Service{Sealer: sealer}
+	worker := mailsync.New(log, st, set)
+	go worker.Run(ctx)
+	apiServer := api.New(log, st, set, worker, version, web.Handler())
 	token, err := apiServer.PrepareSetup(ctx)
 	if err != nil {
 		log.Error("setup check failed", "err", err)
