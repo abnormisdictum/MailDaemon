@@ -22,12 +22,18 @@ const fmtShort = (s) => {
   return d.toLocaleDateString(undefined, { dateStyle: "medium" });
 };
 
+function loadCollapsed() {
+  try { return JSON.parse(localStorage.getItem("md-collapsed-accounts") || "[]"); } catch { return []; }
+}
+
 const ROLE_ORDER = { inbox: 0, drafts: 1, sent: 2, archive: 3, junk: 4, trash: 5, "": 6 };
 
 export async function mailView(main) {
   const st = {
     accounts: [], mailboxes: [], mailbox: null, q: "",
     messages: [], next: "", open: null, timer: null, providers: { microsoft: false },
+    ai: { available: false, reason: "", model: "" }, aiModels: null, aiHistory: [],
+    collapsed: new Set(loadCollapsed()),
   };
   const sidebar = h("aside", { class: "mail-side", "aria-label": "Folders" });
   const listPane = h("section", { class: "mail-list", "aria-label": "Messages" });
@@ -79,18 +85,32 @@ export async function mailView(main) {
     const totalUnread = st.mailboxes.reduce((n, m) => n + m.unseen, 0);
     sidebar.replaceChildren(
       h("button", { class: "primary block", onclick: () => compose({}), disabled: !st.accounts.length }, "Compose"),
+      st.accounts.length ? h("button", { class: "block", onclick: askDialog,
+        title: st.ai.available ? "Ask questions about your mail" : st.ai.reason }, "Ask AI") : null,
       h("nav", { class: "folders" },
         st.accounts.length ? folderLink("", "All mail", totalUnread, "Every folder of every account") : null,
-        st.accounts.map((a) => h("div", { class: "account" },
-          h("div", { class: "account-head" },
-            h("span", { class: "account-name", title: a.email }, a.name),
-            h("button", { class: "ghost small", title: "Download new mail now", onclick: () => syncNow(a) }, "Sync"),
-            h("button", { class: "ghost small", title: "Edit account settings", onclick: () => accountDialog(a) }, "Edit")),
-          syncStatus(a),
-          st.mailboxes.filter((m) => m.account_id === a.id)
-            .sort((x, y) => (ROLE_ORDER[x.role] ?? 6) - (ROLE_ORDER[y.role] ?? 6) || x.name.localeCompare(y.name))
-            .map((m) => folderLink(m.id, m.role === "inbox" ? "Inbox" : m.name, m.unseen,
-              m.local ? "Copies of messages sent from MailDaemon" : m.name))))),
+        st.accounts.map((a) => {
+          const boxes = st.mailboxes.filter((m) => m.account_id === a.id);
+          const collapsed = st.collapsed.has(a.id);
+          const unread = boxes.reduce((n, m) => n + m.unseen, 0);
+          const status = syncStatus(a);
+          const problem = a.last_sync_error || a.pending_changes_error;
+          return h("div", { class: "account" + (collapsed ? " collapsed" : "") },
+            h("div", { class: "account-head" },
+              h("button", { class: "ghost small toggle", "aria-expanded": collapsed ? "false" : "true",
+                title: collapsed ? `Show the folders of ${a.name}` : `Hide the folders of ${a.name}`,
+                onclick: () => toggleAccount(a.id) },
+                h("span", { class: "chevron", "aria-hidden": "true" }, collapsed ? "▸" : "▾"),
+                h("span", { class: "account-name", title: a.email }, a.name),
+                collapsed && unread ? h("span", { class: "count" }, String(unread)) : null),
+              h("button", { class: "ghost small", title: "Download new mail now", onclick: () => syncNow(a) }, "Sync"),
+              h("button", { class: "ghost small", title: "Edit account settings", onclick: () => accountDialog(a) }, "Edit")),
+            collapsed && !problem ? null : status,
+            collapsed ? null : boxes
+              .sort((x, y) => (ROLE_ORDER[x.role] ?? 6) - (ROLE_ORDER[y.role] ?? 6) || x.name.localeCompare(y.name))
+              .map((m) => folderLink(m.id, m.role === "inbox" ? "Inbox" : m.name, m.unseen,
+                m.local ? "Copies of messages sent from MailDaemon" : m.name)));
+        })),
       h("button", { class: "block", onclick: () => accountDialog(null) }, "Add account"));
   }
 
@@ -217,6 +237,7 @@ export async function mailView(main) {
           toast(account?.in_protocol === "imap" && !folder?.local ? "Marked as unread, here and on the server." : "Marked as unread.");
         } }, "Mark unread"),
         moveControl(m, account, folder),
+        st.ai.available ? h("button", { class: "small", onclick: (e) => summarize(m, e.target) }, "Summarize") : null,
         h("button", { class: "small danger", onclick: () => deleteMessage(m, account, folder) }, "Delete"),
         h("a", { class: "btn small", href: `/api/v1/mail/messages/${m.id}/raw`, download: "" }, "Download original")),
       h("article", { class: "message" },
@@ -231,6 +252,7 @@ export async function mailView(main) {
         m.parse_errors?.length ? h("details", { class: "banner" },
           h("summary", null, `This message is malformed in ${m.parse_errors.length} place(s). Nothing was lost: the original is stored and can be downloaded.`),
           h("ul", null, m.parse_errors.map((e) => h("li", null, e)))) : null,
+        h("div", { class: "ai-summary", hidden: true }),
         h("pre", { class: "mail-body" }, m.text_body || "(This message has no text.)"),
         hasHTML ? h("p", { class: "muted small" }, "Shown as plain text. The HTML version is not displayed, which blocks tracking images and scripts. It is stored and included in the original.") : null,
         attachments.length ? h("div", { class: "attachments" },
@@ -250,6 +272,123 @@ export async function mailView(main) {
             h("td", null, [p.content_type, p.charset && `charset ${p.charset}`, p.transfer_encoding,
               p.disposition, p.filename, !p.multipart && fmtSize(p.content_size)].filter(Boolean).join(" · "),
               p.errors?.length ? h("div", { class: "bad-text small" }, p.errors.join("; ")) : null))))))));
+  }
+
+  // ---- collapsing accounts ----
+
+  function toggleAccount(id) {
+    if (st.collapsed.has(id)) st.collapsed.delete(id);
+    else st.collapsed.add(id);
+    try { localStorage.setItem("md-collapsed-accounts", JSON.stringify([...st.collapsed])); } catch { /* per-session only */ }
+    drawSidebar();
+  }
+
+  // ---- AI ----
+
+  async function modelOptions() {
+    if (!st.aiModels) {
+      try { st.aiModels = (await api("GET", "/ai/models")).models; } catch { st.aiModels = []; }
+    }
+    const list = st.aiModels.includes(st.ai.model) || !st.ai.model ? st.aiModels : [st.ai.model, ...st.aiModels];
+    return list.map((m) => [m, m === st.ai.model ? `${m} (default)` : m]);
+  }
+
+  function aiNote(model) {
+    return h("p", { class: "muted small" }, `Written by AI (${model}). It can be wrong; check important details in the messages.`);
+  }
+
+  async function summarize(m, btn) {
+    const box = reader.querySelector(".ai-summary");
+    btn.disabled = true;
+    box.hidden = false;
+    box.replaceChildren(h("p", { class: "muted small" }, "Summarizing…"));
+    try {
+      const r = await api("POST", "/ai/summarize", { message_id: m.id });
+      box.replaceChildren(h("h3", { class: "subhead" }, "Summary"), h("p", { class: "ai-text" }, r.summary), aiNote(r.model));
+    } catch (err) {
+      box.replaceChildren(h("p", { class: "result bad" }, err.message));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function aiDraftRow(sourceID, body) {
+    const quote = body.value;
+    const instr = h("input", { type: "text", placeholder: "Optional: what should the reply say? For example: accept, and suggest Tuesday instead", "aria-label": "Instruction for the AI draft", maxlength: "1000" });
+    const out = h("span", { class: "muted small" });
+    const btn = h("button", { type: "button", class: "small", onclick: async () => {
+      btn.disabled = true;
+      out.textContent = "Writing a draft…";
+      try {
+        const r = await api("POST", "/ai/draft", { message_id: sourceID, instruction: instr.value });
+        body.value = r.body + "\n" + quote;
+        out.textContent = `Draft written by AI (${r.model}). Read it before sending.`;
+        body.focus();
+      } catch (err) {
+        out.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    } }, "Draft with AI");
+    return h("div", { class: "field" }, h("label", null, "AI draft"), h("div", { class: "ai-draft" }, instr, btn), out);
+  }
+
+  function askDialog() {
+    if (!st.ai.available) {
+      openDialog("Ask AI", (close) => h("div", null, h("p", null, st.ai.reason),
+        h("div", { class: "form-actions" }, h("button", { type: "button", onclick: close }, "Close"))));
+      return;
+    }
+    openDialog("Ask AI about your mail", (close) => {
+      const history = h("div", { class: "ai-history" });
+      const question = h("textarea", { name: "question", rows: "3", "aria-label": "Your question", maxlength: "2000",
+        placeholder: "For example: When is the Acme invoice due? or: What did Anna ask me last week?" });
+      const modelField = field({ label: "Model", name: "model", type: "select", value: st.ai.model, options: [[st.ai.model, `${st.ai.model} (default)`]] });
+      modelOptions().then((opts) => {
+        const sel = modelField.querySelector("select");
+        const current = sel.value;
+        sel.replaceChildren(...opts.map(([v, l]) => h("option", { value: v }, l)));
+        sel.value = current;
+      });
+      const useOpen = st.open ? field({ label: `Include the open message: “${st.open.subject || "(no subject)"}”`, name: "use_open", type: "checkbox", value: true }) : null;
+
+      const drawHistory = () => history.replaceChildren(...st.aiHistory.map((e) => h("div", { class: "ai-entry" },
+        h("p", { class: "ai-q" }, e.question),
+        e.pending ? h("p", { class: "muted small" }, "Thinking…") : e.error ? h("p", { class: "result bad" }, e.error) : [
+          h("p", { class: "ai-text" }, e.answer),
+          e.sources.length ? h("div", { class: "ai-sources" }, h("span", { class: "muted small" }, "Sources: "),
+            e.sources.map((d, i) => h("button", { type: "button", class: "small", title: `${d.from_name || d.from_address}, ${fmtDateTime(d.date)}`,
+              onclick: () => { close(); openMessage(d.id); } }, `[${i + 1}] ${d.subject || "(no subject)"}`))) : null,
+          aiNote(e.model)])));
+
+      const form = h("form", null, history, formError(),
+        h("div", { class: "field" }, question, h("span", { class: "error" })),
+        h("div", { class: "grid-2" }, modelField, useOpen || h("div")),
+        h("p", { class: "muted small mb" }, "Your question and the most relevant messages are sent to your organization's AI server. Only your own mail is used."),
+        h("div", { class: "form-actions" },
+          st.aiHistory.length ? h("button", { type: "button", class: "ghost", onclick: () => { st.aiHistory = []; drawHistory(); } }, "Clear") : null,
+          h("button", { type: "button", onclick: close }, "Close"),
+          h("button", { type: "submit", class: "primary", "data-busy": "Asking…" }, "Ask")));
+      question.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) form.requestSubmit(); });
+      drawHistory();
+      setTimeout(() => question.focus(), 0);
+      return bindForm(form, async (v) => {
+        const q = question.value.trim();
+        if (!q) throw new ApiError({ field: "question", detail: "Type a question." });
+        const entry = { question: q, pending: true };
+        st.aiHistory.push(entry);
+        drawHistory();
+        question.value = "";
+        try {
+          const r = await api("POST", "/ai/ask", { question: q, model: v.model, message_id: v.use_open && st.open ? st.open.id : "" });
+          Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources, model: r.model });
+        } catch (err) {
+          Object.assign(entry, { pending: false, error: err.message });
+        }
+        drawHistory();
+        history.lastChild?.scrollIntoView({ block: "nearest" });
+      });
+    }, "wide");
   }
 
   // ---- delete and move ----
@@ -342,6 +481,7 @@ export async function mailView(main) {
       subject: /^re:/i.test(subj) ? subj : `Re: ${subj}`,
       body: quote(m),
       in_reply_to: m.message_id,
+      source_id: m.id,
       references: [m.references, m.message_id].filter(Boolean).join(" "),
     };
   }
@@ -401,6 +541,7 @@ export async function mailView(main) {
           field({ label: "Cc", name: "cc", value: draft.cc }),
           field({ label: "Bcc", name: "bcc", value: draft.bcc, help: "Bcc recipients are hidden from everyone else." })),
         field({ label: "Subject", name: "subject", value: draft.subject, maxlength: 900 }),
+        draft.source_id && st.ai.available ? aiDraftRow(draft.source_id, body) : null,
         h("div", { class: "field" }, body, h("span", { class: "error" })),
         h("div", { class: "toolbar mb" },
           h("label", { for: "compose-files", class: "btn small" }, "Attach files"), fileInput,
@@ -644,6 +785,7 @@ export async function mailView(main) {
   }
 
   st.providers = await api("GET", "/mail/providers").catch(() => ({ microsoft: false }));
+  st.ai = await api("GET", "/ai/status").catch(() => ({ available: false, reason: "AI status could not be loaded.", model: "" }));
   await loadSidebar();
   await loadList();
   poll();

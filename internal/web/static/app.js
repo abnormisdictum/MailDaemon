@@ -600,24 +600,37 @@ async function settingsForm(main, path, { onSaved } = {}) {
 
 function localAITest(form) {
   const result = h("p", { class: "result", role: "status" });
-  const btn = h("button", { type: "button", onclick: async () => {
+  const models = h("datalist", { id: "ai-models" });
+  const run = async (quiet) => {
     const url = form.elements["ai.localai_url"].value;
     const key = form.elements["ai.localai_api_key"].value;
+    if (!url) { if (!quiet) { result.className = "result bad"; result.textContent = "Enter the LocalAI URL first."; } return; }
     btn.disabled = true;
     result.className = "result muted";
-    result.textContent = "Testing…";
+    result.textContent = quiet ? "Loading the server's models…" : "Testing…";
     try {
       const r = await api("POST", "/platform/settings/test-localai", { url, api_key: key || undefined });
       result.className = "result " + (r.ok ? "ok" : "bad");
-      result.textContent = r.detail;
+      result.textContent = r.detail + (r.models.length ? " Choose one under Default model." : "");
+      models.replaceChildren(...r.models.map((m) => h("option", { value: m })));
     } catch (err) {
       result.className = "result bad";
       result.textContent = err.message;
     } finally {
       btn.disabled = false;
     }
-  } }, "Test connection");
-  return h("div", null, h("div", { class: "toolbar" }, btn,
+  };
+  const btn = h("button", { type: "button", onclick: () => run(false) }, "Test connection");
+  // Offer the server's models as suggestions for the default-model field.
+  setTimeout(() => {
+    const modelInput = form.elements["ai.chat_model"];
+    if (modelInput) {
+      modelInput.setAttribute("list", "ai-models");
+      modelInput.setAttribute("placeholder", "Press Test connection to list models");
+    }
+    if (form.elements["ai.localai_url"].value) run(true);
+  }, 0);
+  return h("div", null, models, h("div", { class: "toolbar" }, btn,
     h("span", { class: "muted small" }, "Uses the values in this form, saved or not.")), result);
 }
 

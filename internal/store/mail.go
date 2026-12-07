@@ -759,3 +759,42 @@ func (t *Tx) RetryOps(accountID string) error {
 	_, err := t.exec(`UPDATE mail_ops SET next_attempt_at = now() WHERE account_id = $1`, accountID)
 	return err
 }
+
+// ---- AI retrieval ----
+
+// AIDoc is a message given to the AI assistant as context.
+type AIDoc struct {
+	ID          string    `json:"id"`
+	Subject     string    `json:"subject"`
+	FromName    string    `json:"from_name"`
+	FromAddress string    `json:"from_address"`
+	Date        time.Time `json:"date"`
+	Text        string    `json:"-"`
+}
+
+// SearchForAI returns a user's messages that best match the words, most
+// relevant first; with no words, the most recent ones. maxText limits the
+// text returned per message.
+func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int) ([]AIDoc, error) {
+	terms := make([]string, len(words))
+	for i, w := range words {
+		terms[i] = w + ":*" // prefix match; words are letters and digits only
+	}
+	rows, err := t.query(`SELECT id, subject, from_name, from_address, sort_date, left(text_body, $4)
+		FROM messages WHERE user_id = $1 AND ($2 = '' OR search @@ to_tsquery('simple', $2))
+		ORDER BY CASE WHEN $2 = '' THEN 0 ELSE ts_rank_cd(search, to_tsquery('simple', $2)) END DESC, sort_date DESC
+		LIMIT $3`, userID, strings.Join(terms, " | "), limit, maxText)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AIDoc
+	for rows.Next() {
+		var d AIDoc
+		if err := rows.Scan(&d.ID, &d.Subject, &d.FromName, &d.FromAddress, &d.Date, &d.Text); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}

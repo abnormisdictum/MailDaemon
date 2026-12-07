@@ -5,8 +5,8 @@ lives in PostgreSQL, the system is configured through its REST API and admin
 interface, and plugins plus a LocalAI assistant integration extend it.
 
 > **Status:** early. Setup, sign-in, organizations, users, settings, the
-> activity log, and reading and sending mail through existing IMAP, POP3 and
-> SMTP accounts work.
+> activity log, reading and sending mail through existing IMAP, POP3 and SMTP
+> accounts (including Microsoft 365), and the LocalAI assistant work.
 
 ## Principles
 
@@ -69,6 +69,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…` | Signed-in users |
 | Organization | `/admin/users…`, `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…`, `/platform/settings…`, `/platform/audit` | Platform administrators |
+| AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft` | Users whose organization allows AI |
 | Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`), `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
 
 Security measures:
@@ -157,6 +158,31 @@ is fuzz-tested.
   skipped and reported on the account.
 - Connections to loopback and link-local addresses are always refused.
   Private-network mail servers need *Allow mail servers on private networks*.
+
+## AI assistant
+
+MailDaemon uses your own LocalAI server (or any OpenAI-compatible one) for
+three features:
+- **Ask AI:** answers questions about your mail. The most relevant messages
+  are found with PostgreSQL full-text search and given to the model. The
+  answer cites them, and the citations open the message.
+- **Summarize:** bullet points above any message.
+- **Draft with AI:** writes a reply, with an optional instruction such as
+  "accept, and suggest Tuesday instead".
+
+**Setup:**
+1. A platform administrator enters the LocalAI URL in *System settings → AI*,
+   presses *Test connection* to list the server's models, and picks the
+   *Default model*. Users can choose another model per question in *Ask AI*.
+2. AI is off for each organization until its administrator turns on
+   *Settings → Allow the AI assistant*.
+
+**Safety:**
+- The model only ever sees the asking user's own mail.
+- It has no tools: it can't send, delete or change anything, and its answer
+  is shown as plain text.
+- The prompt tells it that email content is data, not instructions.
+- Requests are rate-limited per user.
 
 ## Bootstrap settings
 

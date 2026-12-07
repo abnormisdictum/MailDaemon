@@ -19,15 +19,16 @@ import (
 
 // Server holds the API's dependencies.
 type Server struct {
-	log      *slog.Logger
-	store    *store.Store
-	settings *settings.Service
-	version  string
-	web      http.Handler
-	limiter  *auth.Limiter
-	sync     *mailsync.Worker
-	flowOnce sync.Once
-	flows    *flowStore
+	log       *slog.Logger
+	store     *store.Store
+	settings  *settings.Service
+	version   string
+	web       http.Handler
+	limiter   *auth.Limiter
+	aiLimiter *auth.Limiter
+	sync      *mailsync.Worker
+	flowOnce  sync.Once
+	flows     *flowStore
 
 	setupMu    sync.Mutex
 	setupToken string // empty once setup is complete
@@ -37,7 +38,7 @@ type Server struct {
 func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, version string, web http.Handler) *Server {
 	return &Server{
 		log: log, store: st, settings: set, version: version, web: web, sync: worker,
-		limiter: auth.NewLimiter(10, 15*time.Minute),
+		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
 	}
 }
 
@@ -136,6 +137,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/mail/providers", s.authed(anyUser, s.providers))
 	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/start", s.authed(anyUser, s.startMicrosoft))
 	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/poll", s.authed(anyUser, s.pollMicrosoft))
+
+	// AI (each user's own mail, when their organization allows it).
+	mux.HandleFunc("GET /api/v1/ai/status", s.authed(anyUser, s.aiStatus))
+	mux.HandleFunc("GET /api/v1/ai/models", s.authed(anyUser, s.aiModels))
+	mux.HandleFunc("POST /api/v1/ai/ask", s.authed(anyUser, s.aiAsk))
+	mux.HandleFunc("POST /api/v1/ai/summarize", s.authed(anyUser, s.aiSummarize))
+	mux.HandleFunc("POST /api/v1/ai/draft", s.authed(anyUser, s.aiDraft))
 
 	// Organization (tenant) admins.
 	mux.HandleFunc("GET /api/v1/admin/users", s.authed(tenantAdmin, s.listUsers))

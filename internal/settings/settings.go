@@ -69,14 +69,17 @@ var Registry = []Def{
 		Help: "common allows work, school and personal accounts; organizations allows only work and school accounts; consumers allows only personal accounts. You can also enter one directory's ID or domain.",
 		Type: String, Default: "common", Min: 1, Max: 100},
 	{Key: "ai.localai_url", Scope: Platform, Group: "AI", Label: "LocalAI URL",
-		Help: "Base URL of your LocalAI server, for example http://192.168.1.20:8080. Stored for the AI assistant, which is not available yet.",
+		Help: "Base URL of your LocalAI (or other OpenAI-compatible) server, for example http://192.168.1.20:8080. Mail text is sent to this server when users use the assistant, summaries or AI drafts.",
 		Type: URL, Max: 2048},
 	{Key: "ai.localai_api_key", Scope: Platform, Group: "AI", Label: "LocalAI API key",
 		Help: "Only needed if your LocalAI server requires one. Stored encrypted; it cannot be viewed after saving.",
 		Type: Secret, Max: 512},
+	{Key: "ai.chat_model", Scope: Platform, Group: "AI", Label: "Default model",
+		Help: "Used for the assistant, summaries and reply drafts. Press Test connection to list the server's models. Users can pick another model in the assistant.",
+		Type: String, Max: 200},
 
 	{Key: "ai.enabled", Scope: Tenant, Group: "AI", Label: "Allow the AI assistant",
-		Help: "Lets this organization's users use the AI assistant once it is available. Off by default.",
+		Help: "Lets this organization's users ask questions about their mail, summarize messages and draft replies with AI. Their mail text is then sent to the platform's AI server. Off by default.",
 		Type: Bool, Default: false},
 }
 

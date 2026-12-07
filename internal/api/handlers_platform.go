@@ -2,15 +2,14 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/ai"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
@@ -193,38 +192,17 @@ func (s *Server) testLocalAI(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	ok, detail := probeLocalAI(r.Context(), u.String()+"/v1/models", key)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "detail": detail})
-	return nil
-}
-
-func probeLocalAI(ctx context.Context, endpoint, key string) (bool, string) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	models, err := ai.Client{BaseURL: u.String(), APIKey: key, HTTP: &http.Client{Timeout: 10 * time.Second}}.Models(ctx)
 	if err != nil {
-		return false, "The URL is not valid."
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error(), "models": []string{}})
+		return nil
 	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	detail := fmt.Sprintf("Connected. The server offers %d model(s).", len(models))
+	if len(models) == 0 {
+		detail = "Connected, but the server offers no models. Install a model in LocalAI first."
 	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, "Could not connect: " + err.Error()
-	}
-	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return false, "The server rejected the API key (HTTP " + fmt.Sprint(resp.StatusCode) + ")."
-	case resp.StatusCode != http.StatusOK:
-		return false, "Unexpected response: HTTP " + fmt.Sprint(resp.StatusCode) + ". Is this a LocalAI server?"
-	}
-	var body struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-		return false, "The server answered, but not with a LocalAI model list."
-	}
-	return true, fmt.Sprintf("Connected. The server reports %d model(s).", len(body.Data))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": len(models) > 0, "detail": detail, "models": models})
+	return nil
 }

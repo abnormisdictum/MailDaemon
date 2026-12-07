@@ -27,7 +27,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
 
-func testServer(t *testing.T) (*httptest.Server, string) {
+func testServer(t *testing.T) (*httptest.Server, string, *store.Store) {
 	t.Helper()
 	admin := os.Getenv("TEST_DATABASE_URL")
 	if admin == "" {
@@ -71,7 +71,7 @@ func testServer(t *testing.T) (*httptest.Server, string) {
 	}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return srv, token
+	return srv, token, st
 }
 
 func mustExec(t *testing.T, db *sql.DB, q string) {
@@ -123,7 +123,7 @@ func (c *client) expect(want int, method, path string, body any, out any) {
 }
 
 func TestTenantIsolationAndRoles(t *testing.T) {
-	srv, token := testServer(t)
+	srv, token, _ := testServer(t)
 	platform := newClient(t, srv)
 
 	platform.expect(400, "POST", "/setup", map[string]string{"token": "WRONG", "instance_name": "T",
@@ -193,7 +193,7 @@ func TestTenantIsolationAndRoles(t *testing.T) {
 }
 
 func TestCrossSiteRequestsRejected(t *testing.T) {
-	srv, _ := testServer(t)
+	srv, _, _ := testServer(t)
 	req, _ := http.NewRequest("POST", srv.URL+"/api/v1/auth/login", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://evil.example")
