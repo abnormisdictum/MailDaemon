@@ -1,0 +1,150 @@
+// Package api implements MailDaemon's REST API (/api/v1) and serves the web UI.
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/abnormisdictum/maildaemon/internal/auth"
+	"github.com/abnormisdictum/maildaemon/internal/settings"
+	"github.com/abnormisdictum/maildaemon/internal/store"
+)
+
+// Server holds the API's dependencies.
+type Server struct {
+	log      *slog.Logger
+	store    *store.Store
+	settings *settings.Service
+	version  string
+	web      http.Handler
+	limiter  *auth.Limiter
+
+	setupMu    sync.Mutex
+	setupToken string // empty once setup is complete
+}
+
+// New creates the API server. web serves the embedded UI.
+func New(log *slog.Logger, st *store.Store, set *settings.Service, version string, web http.Handler) *Server {
+	return &Server{
+		log: log, store: st, settings: set, version: version, web: web,
+		limiter: auth.NewLimiter(10, 15*time.Minute),
+	}
+}
+
+// PrepareSetup generates a one-time setup token if no user exists yet, and
+// returns it ("" when setup is already done). The token is printed to the
+// server log so only someone with access to the host can claim the instance.
+func (s *Server) PrepareSetup(ctx context.Context) (string, error) {
+	var n int
+	if err := s.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		n, err = tx.CountUsers()
+		return err
+	}); err != nil {
+		return "", err
+	}
+	if n > 0 {
+		return "", nil
+	}
+	const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" // no 0/O, 1/I
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	for i, c := range b {
+		if i > 0 && i%4 == 0 {
+			sb.WriteByte('-')
+		}
+		sb.WriteByte(alphabet[int(c)%len(alphabet)])
+	}
+	s.setupMu.Lock()
+	s.setupToken = sb.String()
+	s.setupMu.Unlock()
+	return s.setupToken, nil
+}
+
+func (s *Server) setupRequired() bool {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+	return s.setupToken != ""
+}
+
+func (s *Server) checkSetupToken(t string) bool {
+	t = strings.ToUpper(strings.TrimSpace(t))
+	return subtle.ConstantTimeCompare([]byte(t), []byte(s.setupToken)) == 1
+}
+
+// Handler returns the root HTTP handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.store.Ping(ctx); err != nil {
+			s.log.Warn("readiness check failed", "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	// Public.
+	mux.HandleFunc("GET /api/v1/bootstrap", s.handle(s.bootstrap))
+	mux.HandleFunc("POST /api/v1/setup", s.handle(s.setup))
+	mux.HandleFunc("POST /api/v1/auth/login", s.handle(s.login))
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handle(s.logout))
+
+	// Every signed-in user.
+	mux.HandleFunc("GET /api/v1/me", s.authed(pendingPassword, s.me))
+	mux.HandleFunc("PATCH /api/v1/me", s.authed(anyUser, s.updateMe))
+	mux.HandleFunc("POST /api/v1/me/password", s.authed(pendingPassword, s.changePassword))
+	mux.HandleFunc("GET /api/v1/me/sessions", s.authed(anyUser, s.listSessions))
+	mux.HandleFunc("DELETE /api/v1/me/sessions/{id}", s.authed(anyUser, s.deleteSession))
+	mux.HandleFunc("POST /api/v1/me/sessions/revoke-others", s.authed(anyUser, s.revokeOtherSessions))
+
+	// Organization (tenant) admins.
+	mux.HandleFunc("GET /api/v1/admin/users", s.authed(tenantAdmin, s.listUsers))
+	mux.HandleFunc("POST /api/v1/admin/users", s.authed(tenantAdmin, s.createUser))
+	mux.HandleFunc("PATCH /api/v1/admin/users/{id}", s.authed(tenantAdmin, s.updateUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/password", s.authed(tenantAdmin, s.resetPassword))
+	mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.authed(tenantAdmin, s.deleteUser))
+	mux.HandleFunc("GET /api/v1/admin/settings", s.authed(tenantAdmin, s.tenantSettings))
+	mux.HandleFunc("PUT /api/v1/admin/settings", s.authed(tenantAdmin, s.putTenantSettings))
+	mux.HandleFunc("GET /api/v1/admin/audit", s.authed(tenantAdmin, s.tenantAudit))
+
+	// Platform admins.
+	mux.HandleFunc("GET /api/v1/platform/tenants", s.authed(platformAdmin, s.listTenants))
+	mux.HandleFunc("POST /api/v1/platform/tenants", s.authed(platformAdmin, s.createTenant))
+	mux.HandleFunc("PATCH /api/v1/platform/tenants/{id}", s.authed(platformAdmin, s.updateTenant))
+	mux.HandleFunc("DELETE /api/v1/platform/tenants/{id}", s.authed(platformAdmin, s.deleteTenant))
+	mux.HandleFunc("GET /api/v1/platform/settings", s.authed(platformAdmin, s.platformSettings))
+	mux.HandleFunc("PUT /api/v1/platform/settings", s.authed(platformAdmin, s.putPlatformSettings))
+	mux.HandleFunc("POST /api/v1/platform/settings/test-localai", s.authed(platformAdmin, s.testLocalAI))
+	mux.HandleFunc("GET /api/v1/platform/audit", s.authed(platformAdmin, s.platformAudit))
+
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeProblem(w, &problem{Status: http.StatusNotFound, Title: "Not found", Detail: "No such API endpoint."})
+	})
+	mux.Handle("/", s.web)
+
+	return s.logAndRecover(securityHeaders(sameOrigin(mux)))
+}
+
+// audit records an event; tenantID "" records a platform event.
+func (s *Server) audit(tx *store.Tx, r *http.Request, actor *store.User, tenantID, action, detail string) error {
+	e := store.AuditEntry{TenantID: tenantID, Action: action, Detail: detail, IP: clientIP(r)}
+	if actor != nil {
+		e.ActorID, e.ActorEmail = actor.ID, actor.Email
+	}
+	return tx.Audit(e)
+}

@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -17,8 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/api"
 	"github.com/abnormisdictum/maildaemon/internal/config"
-	"github.com/abnormisdictum/maildaemon/internal/server"
+	"github.com/abnormisdictum/maildaemon/internal/seal"
+	"github.com/abnormisdictum/maildaemon/internal/settings"
+	"github.com/abnormisdictum/maildaemon/internal/store"
+	"github.com/abnormisdictum/maildaemon/internal/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -50,14 +53,49 @@ func serve() int {
 		log.Error("invalid configuration", "err", err)
 		return 1
 	}
+	if !cfg.DB.Configured() {
+		log.Error("database password is not set (MAILDAEMON_DB_PASSWORD or /run/secrets/maildaemon_db_password)")
+		return 1
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		log.Error("data directory is not writable", "dir", cfg.DataDir, "err", err)
 		return 1
 	}
+	sealer, err := seal.LoadOrCreate(cfg.DataDir)
+	if err != nil {
+		log.Error("master key unavailable", "err", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, err := connect(ctx, log, cfg.DB.DSN())
+	if err != nil {
+		log.Error("database unavailable", "err", err)
+		return 1
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		log.Error("database migration failed", "err", err)
+		return 1
+	}
+
+	apiServer := api.New(log, st, &settings.Service{Sealer: sealer}, version, web.Handler())
+	token, err := apiServer.PrepareSetup(ctx)
+	if err != nil {
+		log.Error("setup check failed", "err", err)
+		return 1
+	}
+	if token != "" {
+		log.Warn("SETUP REQUIRED: open the web interface and enter this setup token", "setup_token", token)
+	}
+
+	go cleanupSessions(ctx, log, st)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           server.New(log, dbReachable(cfg.DB)),
+		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -65,13 +103,9 @@ func serve() int {
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("maildaemon started", "version", version, "listen", cfg.Listen, "db_configured", cfg.DB.Configured())
+	log.Info("maildaemon started", "version", version, "listen", cfg.Listen)
 
 	select {
 	case err := <-errc:
@@ -90,19 +124,43 @@ func serve() int {
 	return 0
 }
 
-// dbReachable checks that the database accepts TCP connections. It will be
-// replaced by a real ping once the database layer lands.
-func dbReachable(db config.DB) server.Checker {
-	return func(ctx context.Context) error {
-		if !db.Configured() {
-			return errors.New("database password not configured")
+// connect retries for up to a minute, so the app tolerates a database that
+// is still starting.
+func connect(ctx context.Context, log *slog.Logger, dsn string) (*store.Store, error) {
+	deadline := time.Now().Add(time.Minute)
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := store.Open(attemptCtx, dsn)
+		cancel()
+		if err == nil {
+			return st, nil
 		}
-		var d net.Dialer
-		conn, err := d.DialContext(ctx, "tcp", db.Addr())
-		if err != nil {
-			return err
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return nil, err
 		}
-		return conn.Close()
+		log.Warn("waiting for database", "err", err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func cleanupSessions(ctx context.Context, log *slog.Logger, st *store.Store) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+				return tx.DeleteExpiredSessions()
+			}); err != nil {
+				log.Warn("session cleanup failed", "err", err)
+			}
+		}
 	}
 }
 
@@ -117,7 +175,6 @@ func healthcheck() int {
 	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
 		host = "127.0.0.1"
 	}
-
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
 	if err != nil {

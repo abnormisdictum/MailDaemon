@@ -4,8 +4,8 @@ A self-hosted, multi-tenant email server and archive written in Go. All mail
 lives in PostgreSQL, the system is configured through its REST API and admin
 interface, and plugins plus a LocalAI assistant integration extend it.
 
-> **Status:** early skeleton. The server currently exposes health endpoints
-> only; the mail, API and plugin layers come next.
+> **Status:** early. Setup, sign-in, organizations, users, settings and the
+> activity log work. Mail accounts and syncing come next.
 
 ## Principles
 
@@ -25,8 +25,18 @@ curl -O https://raw.githubusercontent.com/abnormisdictum/maildaemon/main/docker-
 curl -o .env https://raw.githubusercontent.com/abnormisdictum/maildaemon/main/.env.example
 # edit .env and set both passwords (openssl rand -base64 32)
 docker compose up -d
-curl http://127.0.0.1:5141/readyz
+docker compose logs app | grep setup_token   # one-time setup token
 ```
+
+Open `http://<host>:5141`, enter the setup token and create the platform
+administrator. From there:
+
+1. **Organizations → Add organization** creates an organization and its first
+   administrator with a temporary password.
+2. That administrator signs in, chooses their own password, and adds users
+   under **Users**.
+3. **System settings** (platform) and **Settings** (organization) hold every
+   runtime setting. Nothing is configured in files.
 
 Requires Docker Compose 2.23.1 or newer. The app listens on port 5141 on all
 interfaces, so it is reachable from the LAN. Put a TLS reverse proxy in front
@@ -46,6 +56,33 @@ data.
 | Capabilities | none | only those the entrypoint needs to drop privileges |
 | Credentials | DB password as a secret file only | superuser + app role password (init only) |
 | Published ports | 5141 (all interfaces) | none |
+
+## Web interface and API
+
+The UI is a dependency-free single-page app embedded in the binary, with light
+and dark themes. It talks only to the REST API under `/api/v1`:
+
+| Area | Endpoints | Who |
+|---|---|---|
+| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/logout` | Anyone |
+| Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…` | Signed-in users |
+| Organization | `/admin/users…`, `/admin/settings`, `/admin/audit` | Organization administrators |
+| Platform | `/platform/tenants…`, `/platform/settings…`, `/platform/audit` | Platform administrators |
+
+Security measures:
+
+- Passwords: PBKDF2-HMAC-SHA256 with 600,000 iterations.
+- Sessions: random 256-bit tokens, stored only as hashes, in `HttpOnly`,
+  `SameSite=Strict` cookies.
+- Cross-site requests: rejected by Origin and Sec-Fetch checks, and the API
+  accepts JSON only.
+- Sign-in: rate-limited per IP address and per email.
+- Errors: returned as RFC 9457 problem details.
+- Tenant isolation: every query runs under PostgreSQL row-level security, so
+  one organization's administrator cannot see another organization's data.
+  An integration test checks this in CI.
+- Secrets: values such as the LocalAI API key are encrypted with a master key
+  stored in the app's data volume, outside the database.
 
 ## Bootstrap settings
 

@@ -1,0 +1,263 @@
+// Package settings defines every runtime setting in one registry. The API,
+// validation and admin forms are all generated from it: adding a setting
+// means adding one entry to Registry.
+package settings
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/abnormisdictum/maildaemon/internal/seal"
+	"github.com/abnormisdictum/maildaemon/internal/store"
+)
+
+// Scope says who owns a setting.
+type Scope string
+
+const (
+	Platform Scope = "platform" // edited by platform admins
+	Tenant   Scope = "tenant"   // edited by each organization's admins
+)
+
+// Type is a setting's value type.
+type Type string
+
+const (
+	String Type = "string"
+	Int    Type = "int"
+	Bool   Type = "bool"
+	URL    Type = "url"
+	Secret Type = "secret" // write-only, stored encrypted
+)
+
+// Def describes one setting.
+type Def struct {
+	Key     string `json:"key"`
+	Scope   Scope  `json:"-"`
+	Group   string `json:"group"`
+	Label   string `json:"label"`
+	Help    string `json:"help"`
+	Type    Type   `json:"type"`
+	Default any    `json:"default,omitempty"`
+	Min     int    `json:"min,omitempty"` // int: minimum value; string: minimum length
+	Max     int    `json:"max,omitempty"` // int: maximum value; string: maximum length
+}
+
+// Registry lists every setting.
+var Registry = []Def{
+	{Key: "instance.name", Scope: Platform, Group: "General", Label: "Instance name",
+		Help: "Shown in the header, the browser tab and on the sign-in page.",
+		Type: String, Default: "MailDaemon", Min: 1, Max: 60},
+	{Key: "auth.session_hours", Scope: Platform, Group: "Security", Label: "Session lifetime (hours)",
+		Help: "How long a sign-in lasts before the user must sign in again. Applies to new sign-ins.",
+		Type: Int, Default: 12, Min: 1, Max: 720},
+	{Key: "auth.min_password_length", Scope: Platform, Group: "Security", Label: "Minimum password length",
+		Help: "Applies whenever a password is set or changed. Existing passwords keep working.",
+		Type: Int, Default: 12, Min: 8, Max: 128},
+	{Key: "ai.localai_url", Scope: Platform, Group: "AI", Label: "LocalAI URL",
+		Help: "Base URL of your LocalAI server, for example http://192.168.1.20:8080. Stored for the AI assistant, which is not available yet.",
+		Type: URL, Max: 2048},
+	{Key: "ai.localai_api_key", Scope: Platform, Group: "AI", Label: "LocalAI API key",
+		Help: "Only needed if your LocalAI server requires one. Stored encrypted; it cannot be viewed after saving.",
+		Type: Secret, Max: 512},
+
+	{Key: "ai.enabled", Scope: Tenant, Group: "AI", Label: "Allow the AI assistant",
+		Help: "Lets this organization's users use the AI assistant once it is available. Off by default.",
+		Type: Bool, Default: false},
+}
+
+// Defs returns the definitions for a scope, in registry order.
+func Defs(scope Scope) []Def {
+	var out []Def
+	for _, d := range Registry {
+		if d.Scope == scope {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func lookup(scope Scope, key string) (Def, bool) {
+	for _, d := range Registry {
+		if d.Scope == scope && d.Key == key {
+			return d, true
+		}
+	}
+	return Def{}, false
+}
+
+// FieldError reports an invalid value for one setting.
+type FieldError struct {
+	Key     string
+	Message string
+}
+
+func (e *FieldError) Error() string { return e.Key + ": " + e.Message }
+
+// Service reads and writes settings.
+type Service struct{ Sealer *seal.Sealer }
+
+// Values returns every setting in scope with defaults applied. Secrets are
+// reported only as true (set) or false (not set).
+func (s *Service) Values(tx *store.Tx, scope Scope, tenantID string) (map[string]any, error) {
+	stored, err := tx.Settings(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	for _, d := range Defs(scope) {
+		raw, ok := stored[d.Key]
+		switch {
+		case d.Type == Secret:
+			out[d.Key] = ok && string(raw) != `""`
+		case !ok:
+			out[d.Key] = zero(d)
+		default:
+			var v any
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return nil, err
+			}
+			if d.Type == Int {
+				if f, ok := v.(float64); ok {
+					v = int(f)
+				}
+			}
+			out[d.Key] = v
+		}
+	}
+	return out, nil
+}
+
+func zero(d Def) any {
+	if d.Default != nil {
+		return d.Default
+	}
+	switch d.Type {
+	case Int:
+		return 0
+	case Bool:
+		return false
+	}
+	return ""
+}
+
+// Secret returns a decrypted secret setting, or "" if it is not set.
+func (s *Service) Secret(tx *store.Tx, scope Scope, tenantID, key string) (string, error) {
+	stored, err := tx.Settings(tenantID)
+	if err != nil {
+		return "", err
+	}
+	raw, ok := stored[key]
+	if !ok {
+		return "", nil
+	}
+	var sealed string
+	if err := json.Unmarshal(raw, &sealed); err != nil || sealed == "" {
+		return "", err
+	}
+	return s.Sealer.Open(sealed, string(scope)+":"+key)
+}
+
+// Int returns an int setting with its default applied.
+func (s *Service) Int(tx *store.Tx, scope Scope, tenantID, key string) (int, error) {
+	v, err := s.Values(tx, scope, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := v[key].(int)
+	return n, nil
+}
+
+// Str returns a string setting with its default applied.
+func (s *Service) Str(tx *store.Tx, scope Scope, tenantID, key string) (string, error) {
+	v, err := s.Values(tx, scope, tenantID)
+	if err != nil {
+		return "", err
+	}
+	str, _ := v[key].(string)
+	return str, nil
+}
+
+// Apply validates and stores changes. For a secret, a string sets it and null
+// clears it. It returns the keys that were written, for the audit log.
+func (s *Service) Apply(tx *store.Tx, scope Scope, tenantID string, changes map[string]json.RawMessage, by string) ([]string, error) {
+	type write struct {
+		key   string
+		value json.RawMessage
+	}
+	var writes []write
+	for key, raw := range changes {
+		d, ok := lookup(scope, key)
+		if !ok {
+			return nil, &FieldError{key, "Unknown setting."}
+		}
+		v, err := s.validate(d, raw)
+		if err != nil {
+			return nil, &FieldError{key, err.Error()}
+		}
+		writes = append(writes, write{key, v})
+	}
+	var keys []string
+	for _, w := range writes {
+		if err := tx.PutSetting(tenantID, w.key, w.value, by); err != nil {
+			return nil, err
+		}
+		keys = append(keys, w.key)
+	}
+	return keys, nil
+}
+
+func (s *Service) validate(d Def, raw json.RawMessage) (json.RawMessage, error) {
+	switch d.Type {
+	case Bool:
+		var b bool
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return nil, fmt.Errorf("Must be on or off.")
+		}
+		return json.Marshal(b)
+	case Int:
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return nil, fmt.Errorf("Must be a whole number.")
+		}
+		if n < d.Min || n > d.Max {
+			return nil, fmt.Errorf("Must be between %d and %d.", d.Min, d.Max)
+		}
+		return json.Marshal(n)
+	case Secret:
+		if string(raw) == "null" {
+			return json.Marshal("") // cleared
+		}
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || v == "" {
+			return nil, fmt.Errorf("Must be text.")
+		}
+		if len(v) > d.Max {
+			return nil, fmt.Errorf("Must be at most %d characters.", d.Max)
+		}
+		sealed, err := s.Sealer.Seal(v, string(d.Scope)+":"+d.Key)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(sealed)
+	default: // String, URL
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("Must be text.")
+		}
+		v = strings.TrimSpace(v)
+		if n := len([]rune(v)); n < d.Min || (d.Max > 0 && n > d.Max) {
+			return nil, fmt.Errorf("Must be %d to %d characters.", d.Min, d.Max)
+		}
+		if d.Type == URL && v != "" {
+			u, err := url.Parse(v)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return nil, fmt.Errorf("Must be a full http:// or https:// URL.")
+			}
+			v = strings.TrimRight(v, "/")
+		}
+		return json.Marshal(v)
+	}
+}

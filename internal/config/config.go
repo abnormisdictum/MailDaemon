@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,6 +39,18 @@ type DB struct {
 
 // Addr returns host:port.
 func (d DB) Addr() string { return net.JoinHostPort(d.Host, d.Port) }
+
+// DSN returns a postgres:// URL with every part escaped.
+func (d DB) DSN() string {
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(d.User, d.Password),
+		Host:     d.Addr(),
+		Path:     "/" + d.Name,
+		RawQuery: url.Values{"sslmode": {d.SSLMode}}.Encode(),
+	}
+	return u.String()
+}
 
 // Configured reports whether enough is set to attempt a connection.
 func (d DB) Configured() bool { return d.Password != "" }

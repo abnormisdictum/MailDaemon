@@ -1,0 +1,716 @@
+// MailDaemon single-page app: routing, layout and every view.
+import {
+  h, api, ApiError, setAuthErrorHandler, toast, field, bindForm, formError, passwordsMatch,
+  openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme,
+} from "./lib.js";
+
+const state = { boot: null, me: null, minPw: 12, started: false };
+
+const ROLE_LABEL = {
+  platform_admin: "Platform administrator",
+  tenant_admin: "Administrator",
+  user: "Member",
+};
+
+// ---- routing ----
+
+// Every page is one click away in the top bar; every action is one more click.
+const ROUTES = {
+  platform_admin: [
+    { path: "/organizations", title: "Organizations", view: organizationsView },
+    { path: "/system", title: "System settings", view: systemSettingsView },
+    { path: "/activity", title: "Activity", view: activityView },
+  ],
+  tenant_admin: [
+    { path: "/mail", title: "Mail", view: mailView },
+    { path: "/users", title: "Users", view: usersView },
+    { path: "/settings", title: "Settings", view: tenantSettingsView },
+    { path: "/activity", title: "Activity", view: activityView },
+  ],
+  user: [
+    { path: "/mail", title: "Mail", view: mailView },
+  ],
+};
+const ACCOUNT_ROUTE = { path: "/account", title: "Account", view: accountView };
+
+function navigate(path, replace = false) {
+  if (location.pathname !== path) history[replace ? "replaceState" : "pushState"](null, "", path);
+  render();
+}
+
+function onLinkClick(e) {
+  const a = e.target.closest("a[href^='/']");
+  if (!a || a.target || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+  e.preventDefault();
+  navigate(a.getAttribute("href"));
+}
+
+function onAuthError(err) {
+  if (!state.started) return;
+  if (err.code === "unauthenticated") {
+    state.me = null;
+    toast("Your session has ended. Sign in again.", "bad");
+  } else if (state.me) {
+    state.me.must_change_password = true;
+  }
+  render();
+}
+
+async function loadSession() {
+  state.boot = await api("GET", "/bootstrap");
+  state.me = null;
+  if (state.boot.setup_required) return;
+  try {
+    const r = await api("GET", "/me");
+    state.me = r.user;
+    state.minPw = r.min_password_length;
+  } catch (err) {
+    if (err.status !== 401) throw err;
+  }
+}
+
+function mount(node) {
+  const app = document.getElementById("app");
+  app.replaceChildren(node);
+}
+
+function setTitle(title) {
+  const name = state.boot?.instance_name || "MailDaemon";
+  document.title = title ? `${title} · ${name}` : name;
+}
+
+function render() {
+  const path = location.pathname;
+  if (state.boot.setup_required) {
+    if (path !== "/setup") history.replaceState(null, "", "/setup");
+    setTitle("Setup");
+    return mount(setupView());
+  }
+  if (!state.me) {
+    if (path !== "/login") {
+      if (path !== "/" && path !== "/setup") sessionStorage.setItem("after-login", path);
+      history.replaceState(null, "", "/login");
+    }
+    setTitle("Sign in");
+    return mount(loginView());
+  }
+  if (state.me.must_change_password) {
+    if (path !== "/change-password") history.replaceState(null, "", "/change-password");
+    setTitle("Choose a new password");
+    return mount(forcedPasswordView());
+  }
+  const routes = ROUTES[state.me.role] || [];
+  let route = path === ACCOUNT_ROUTE.path ? ACCOUNT_ROUTE : routes.find((r) => r.path === path);
+  if (!route) {
+    route = routes[0] || ACCOUNT_ROUTE;
+    history.replaceState(null, "", route.path);
+  }
+  setTitle(route.title);
+  const main = h("main", { id: "main" });
+  mount(h("div", null, topbar(routes, route), main));
+  route.view(main).catch((err) => {
+    if (err instanceof ApiError && (err.code === "unauthenticated" || err.code === "password_change_required")) return;
+    main.replaceChildren(h("div", { class: "card" }, h("h2", null, "This page could not be loaded"),
+      h("p", { class: "muted" }, err.message)));
+  });
+}
+
+// ---- layout ----
+
+const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
+const THEME_LABEL = { system: "Theme: System", light: "Theme: Light", dark: "Theme: Dark" };
+
+function themeButton() {
+  const btn = h("button", { class: "ghost small", type: "button" });
+  const update = () => {
+    const t = getTheme();
+    btn.textContent = THEME_LABEL[t];
+    btn.title = `Theme: ${t}. Click for ${THEME_NEXT[t]}.`;
+    btn.setAttribute("aria-label", btn.title);
+  };
+  btn.addEventListener("click", () => { setTheme(THEME_NEXT[getTheme()]); update(); });
+  update();
+  return btn;
+}
+
+function topbar(routes, active) {
+  const link = (r, cls) => h("a", { href: r.path, class: cls, "aria-current": r === active ? "page" : null }, r.title);
+  return h("header", { class: "topbar" },
+    h("div", { class: "topbar-inner" },
+      h("a", { href: routes[0]?.path || "/account", class: "brand" },
+        h("img", { src: "/favicon.svg", alt: "" }), state.boot.instance_name),
+      h("nav", { class: "nav", "aria-label": "Main" }, routes.map((r) => link(r))),
+      h("div", { class: "topbar-actions" },
+        themeButton(),
+        h("a", { href: "/account", class: "user-link", title: "Your account",
+          "aria-current": active === ACCOUNT_ROUTE ? "page" : null }, state.me.name),
+        h("button", { class: "small", type: "button", onclick: signOut }, "Sign out"))));
+}
+
+async function signOut() {
+  try { await api("POST", "/auth/logout"); } catch { /* signed out locally either way */ }
+  state.me = null;
+  navigate("/login", true);
+}
+
+function pageHead(title, description, ...actions) {
+  return h("div", { class: "page-head" },
+    h("div", null, h("h1", null, title), description && h("p", null, description)),
+    actions.length ? h("div", { class: "toolbar" }, actions) : null);
+}
+
+function authLayout(content, wide = false) {
+  const insecure = location.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  return h("div", { class: "auth" + (wide ? " auth-wide" : "") },
+    h("div", { class: "brand" }, h("img", { src: "/favicon.svg", alt: "" }), state.boot.instance_name),
+    h("div", { class: "card" },
+      insecure && h("div", { class: "banner" },
+        "This connection is not encrypted (HTTP). Passwords cross the network in clear text. Use HTTPS outside a trusted network."),
+      content));
+}
+
+// tempPasswordField is a visible password input with a Generate button, used
+// when an administrator sets a password the user must change.
+function tempPasswordField(name, label) {
+  const f = field({ label, name, type: "text", required: true, minlength: state.minPw, autocomplete: "off",
+    help: `At least ${state.minPw} characters. Give it to the user securely; they must change it at their first sign-in.` });
+  const input = f.querySelector("input");
+  const gen = h("button", { type: "button", class: "small", onclick: () => { input.value = randomPassword(); input.select(); } }, "Generate");
+  input.after(h("div", { class: "toolbar" }, gen));
+  return f;
+}
+
+function randomPassword() {
+  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(Math.max(16, state.minPw)));
+  return Array.from(bytes, (b) => chars[b % chars.length]).join("");
+}
+
+// ---- setup, sign-in, forced password change ----
+
+function setupView() {
+  const form = h("form", null,
+    formError(),
+    field({ label: "Setup token", name: "token", required: true, autocomplete: "off", placeholder: "XXXX-XXXX-XXXX",
+      help: "Printed in the server log when no administrator exists. Run: docker compose logs app" }),
+    field({ label: "Instance name", name: "instance_name", required: true, value: "MailDaemon", maxlength: 60,
+      help: "Shown in the header and on the sign-in page. You can change it later in System settings." }),
+    h("div", { class: "grid-2" },
+      field({ label: "Your name", name: "name", required: true, maxlength: 100, autocomplete: "name" }),
+      field({ label: "Email", name: "email", type: "email", required: true, autocomplete: "username" })),
+    h("div", { class: "grid-2" },
+      field({ label: "Password", name: "password", type: "password", required: true, autocomplete: "new-password",
+        minlength: state.minPw, help: `At least ${state.minPw} characters.` }),
+      field({ label: "Confirm password", name: "confirm", type: "password", required: true, autocomplete: "new-password" })),
+    h("button", { type: "submit", class: "primary block", "data-busy": "Setting up…" }, "Create administrator and sign in"));
+
+  bindForm(form, async (v) => {
+    if (!passwordsMatch(form, "password", "confirm")) return;
+    await api("POST", "/setup", { token: v.token, instance_name: v.instance_name, name: v.name, email: v.email, password: v.password });
+    await loadSession();
+    toast("Setup complete. You are signed in as the platform administrator.");
+    navigate("/", true);
+  });
+
+  return authLayout([
+    h("h1", null, "Set up MailDaemon"),
+    h("p", { class: "lead" }, "Create the platform administrator. This account manages organizations and system settings; it does not belong to any organization."),
+    form,
+  ], true);
+}
+
+function loginView() {
+  const form = h("form", null,
+    formError(),
+    field({ label: "Email", name: "email", type: "email", required: true, autocomplete: "username" }),
+    field({ label: "Password", name: "password", type: "password", required: true, autocomplete: "current-password" }),
+    h("button", { type: "submit", class: "primary block", "data-busy": "Signing in…" }, "Sign in"));
+
+  bindForm(form, async (v) => {
+    await api("POST", "/auth/login", v);
+    await loadSession();
+    const next = sessionStorage.getItem("after-login") || "/";
+    sessionStorage.removeItem("after-login");
+    navigate(next, true);
+  });
+
+  return authLayout([h("h1", null, "Sign in"), h("p", { class: "lead" }, `Sign in to ${state.boot.instance_name}.`), form]);
+}
+
+function passwordForm({ submitLabel, onDone }) {
+  const form = h("form", null,
+    formError(),
+    field({ label: "Current password", name: "current_password", type: "password", required: true, autocomplete: "current-password" }),
+    field({ label: "New password", name: "new_password", type: "password", required: true, autocomplete: "new-password",
+      minlength: state.minPw, help: `At least ${state.minPw} characters.` }),
+    field({ label: "Confirm new password", name: "confirm", type: "password", required: true, autocomplete: "new-password" }),
+    h("div", { class: "form-actions start" }, h("button", { type: "submit", class: "primary" }, submitLabel)));
+  return bindForm(form, async (v) => {
+    if (!passwordsMatch(form, "new_password", "confirm")) return;
+    await api("POST", "/me/password", { current_password: v.current_password, new_password: v.new_password });
+    form.reset();
+    await onDone();
+  });
+}
+
+function forcedPasswordView() {
+  return authLayout([
+    h("h1", null, "Choose a new password"),
+    h("p", { class: "lead" }, "Your administrator set a temporary password. Choose your own to continue."),
+    passwordForm({
+      submitLabel: "Save password and continue",
+      onDone: async () => {
+        state.me.must_change_password = false;
+        toast("Password changed.");
+        navigate("/", true);
+      },
+    }),
+    h("div", { class: "form-actions start" }, h("button", { type: "button", class: "ghost", onclick: signOut }, "Sign out")),
+  ]);
+}
+
+// ---- tables ----
+
+// table renders rows; columns: [{label, cell(row) -> node|string, className}].
+function table(columns, rows, emptyText) {
+  if (!rows.length) return h("div", { class: "card empty" }, h("p", null, emptyText));
+  return h("div", { class: "table-wrap" }, h("table", null,
+    h("thead", null, h("tr", null, columns.map((c) => h("th", { scope: "col" }, c.label)))),
+    h("tbody", null, rows.map((row) => h("tr", null, columns.map((c) =>
+      h("td", { class: c.className, "data-label": c.label && !c.className ? c.label : null }, c.cell(row))))))));
+}
+
+const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
+
+// ---- mail ----
+
+async function mailView(main) {
+  main.append(
+    pageHead("Mail", null),
+    h("div", { class: "card empty" },
+      h("h2", null, "Mail is not available yet"),
+      h("p", null, "Connecting mail accounts and reading mail is the next feature being built. Your account and organization are ready for it.")));
+}
+
+// ---- account ----
+
+async function accountView(main) {
+  const me = state.me;
+  main.append(pageHead("Account", "Your profile, password, appearance and signed-in devices."));
+
+  const profile = h("form", null,
+    formError(),
+    h("div", { class: "grid-2" },
+      field({ label: "Name", name: "name", required: true, value: me.name, maxlength: 100, autocomplete: "name" }),
+      field({ label: "Email", name: "email_display", value: me.email, disabled: true,
+        help: "Only an administrator can change an email address." })),
+    h("p", { class: "muted small" }, `Role: ${ROLE_LABEL[me.role]}${me.tenant_name ? ` in ${me.tenant_name}` : ""}`),
+    h("div", { class: "form-actions start" }, h("button", { type: "submit", class: "primary" }, "Save profile")));
+  bindForm(profile, async (v) => {
+    const r = await api("PATCH", "/me", { name: v.name });
+    state.me.name = r.user.name;
+    document.querySelector(".user-link").textContent = r.user.name;
+    toast("Profile saved.");
+  });
+
+  const themeSelect = field({ label: "Theme", name: "theme", type: "select", value: getTheme(),
+    options: [["system", "System (follow the device setting)"], ["light", "Light"], ["dark", "Dark"]],
+    help: "Saved in this browser only." });
+  themeSelect.querySelector("select").addEventListener("change", (e) => { setTheme(e.target.value); render(); });
+
+  const sessions = h("div", null, h("p", { class: "muted" }, "Loading…"));
+
+  main.append(
+    h("section", { class: "card" }, h("h2", null, "Profile"), h("p", { class: "muted" }, "How you appear to others."), profile),
+    h("section", { class: "card" }, h("h2", null, "Password"),
+      h("p", { class: "muted" }, "Changing your password signs you out on all other devices."),
+      passwordForm({ submitLabel: "Change password", onDone: async () => { toast("Password changed. Other devices were signed out."); await loadSessions(); } })),
+    h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
+    h("section", { class: "card" }, h("h2", null, "Signed-in devices"),
+      h("p", { class: "muted" }, "Sign out any device you do not recognize."), sessions));
+
+  async function loadSessions() {
+    const list = await api("GET", "/me/sessions");
+    const others = list.filter((s) => !s.current);
+    sessions.replaceChildren(
+      table([
+        { label: "Device", cell: (s) => h("div", null, h("div", { class: "cell-main" }, describeAgent(s.user_agent)),
+            h("div", { class: "cell-sub" }, s.ip || "unknown address")) },
+        { label: "Signed in", cell: (s) => fmtDateTime(s.created_at) },
+        { label: "Last active", cell: (s) => s.current ? badge("This device", "accent") : fmtAgo(s.last_seen_at) },
+        { label: "", className: "actions", cell: (s) => s.current ? null :
+            h("button", { class: "small danger", onclick: async () => {
+              await api("DELETE", `/me/sessions/${s.id}`);
+              toast("Device signed out.");
+              await loadSessions();
+            } }, "Sign out") },
+      ], list, "No active sessions."),
+      others.length ? h("div", { class: "form-actions start mt" },
+        h("button", { class: "danger", onclick: async () => {
+          await api("POST", "/me/sessions/revoke-others");
+          toast("All other devices were signed out.");
+          await loadSessions();
+        } }, `Sign out all other devices (${others.length})`)) : "");
+  }
+  await loadSessions();
+}
+
+// ---- users (organization admins) ----
+
+async function usersView(main) {
+  let users = await api("GET", "/admin/users");
+  const search = h("input", { type: "search", placeholder: "Filter by name or email", "aria-label": "Filter users" });
+  const list = h("div");
+
+  main.append(
+    pageHead("Users", `People in ${state.me.tenant_name}. New users choose their own password at their first sign-in.`,
+      h("button", { class: "primary", onclick: () => userDialog() }, "Add user")),
+    h("div", { class: "toolbar mb" }, search),
+    list);
+  search.addEventListener("input", draw);
+
+  function status(u) {
+    if (u.disabled) return badge("Disabled", "bad");
+    if (u.must_change_password) return badge("Must change password", "warn");
+    return badge("Active", "ok");
+  }
+
+  function draw() {
+    const q = search.value.trim().toLowerCase();
+    const rows = users.filter((u) => !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q));
+    list.replaceChildren(table([
+      { label: "Name", cell: (u) => h("div", null,
+          h("div", { class: "cell-main" }, u.name, u.id === state.me.id ? h("span", { class: "muted" }, " (you)") : null),
+          h("div", { class: "cell-sub" }, u.email)) },
+      { label: "Role", cell: (u) => ROLE_LABEL[u.role] },
+      { label: "Status", cell: status },
+      { label: "Added", cell: (u) => fmtDate(u.created_at) },
+      { label: "", className: "actions", cell: (u) => [
+          h("button", { class: "small", onclick: () => userDialog(u) }, "Edit"),
+          u.id === state.me.id ? null : h("button", { class: "small", onclick: () => resetDialog(u) }, "Reset password"),
+          u.id === state.me.id ? null : h("button", { class: "small danger", onclick: () => deleteUser(u) }, "Delete"),
+        ] },
+    ], rows, q ? "No users match the filter." : "No users yet."));
+  }
+
+  const roleOptions = [["user", "Member: uses mail"], ["tenant_admin", "Administrator: also manages users and settings"]];
+
+  function userDialog(u) {
+    const isNew = !u;
+    const self = u && u.id === state.me.id;
+    openDialog(isNew ? "Add user" : `Edit ${u.name}`, (close) => {
+      const form = h("form", null,
+        formError(),
+        field({ label: "Name", name: "name", required: true, value: u?.name, maxlength: 100 }),
+        isNew ? field({ label: "Email", name: "email", type: "email", required: true,
+          help: "Used to sign in. It cannot be changed later." }) : null,
+        field({ label: "Role", name: "role", type: "select", value: u?.role || "user", options: roleOptions, disabled: self,
+          help: self ? "You cannot change your own role." : null }),
+        isNew ? tempPasswordField("password", "Temporary password") : null,
+        !isNew && !self ? field({ label: "Disable sign-in", name: "disabled", type: "checkbox", value: u.disabled,
+          help: "Signs the user out everywhere and blocks new sign-ins. Their data is kept." }) : null,
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, isNew ? "Add user" : "Save changes")));
+      return bindForm(form, async (v) => {
+        if (isNew) {
+          const created = await api("POST", "/admin/users", v);
+          users.push(created);
+          toast(`${created.name} was added. Share the temporary password with them.`);
+        } else {
+          const updated = await api("PATCH", `/admin/users/${u.id}`,
+            { name: v.name, role: v.role ?? u.role, disabled: v.disabled ?? u.disabled });
+          users = users.map((x) => (x.id === u.id ? updated : x));
+          if (self) { state.me.name = updated.name; document.querySelector(".user-link").textContent = updated.name; }
+          toast("Changes saved.");
+        }
+        users.sort((a, b) => a.name.localeCompare(b.name));
+        draw();
+        close();
+      });
+    });
+  }
+
+  function resetDialog(u) {
+    openDialog(`Reset password for ${u.name}`, (close) => {
+      const form = h("form", null,
+        h("p", null, `${u.name} will be signed out everywhere and must choose a new password at their next sign-in.`),
+        formError(),
+        tempPasswordField("password", "Temporary password"),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, "Reset password")));
+      return bindForm(form, async (v) => {
+        await api("POST", `/admin/users/${u.id}/password`, v);
+        users = users.map((x) => (x.id === u.id ? { ...x, must_change_password: true } : x));
+        draw();
+        toast("Password reset. Share the temporary password with the user.");
+        close();
+      });
+    });
+  }
+
+  function deleteUser(u) {
+    confirmAction({
+      title: `Delete ${u.name}?`,
+      message: `${u.email} will lose access immediately and the account is removed permanently.`,
+      confirmLabel: "Delete user",
+      action: async () => {
+        await api("DELETE", `/admin/users/${u.id}`);
+        users = users.filter((x) => x.id !== u.id);
+        draw();
+        toast(`${u.name} was deleted.`);
+      },
+    });
+  }
+
+  draw();
+}
+
+// ---- organizations (platform admins) ----
+
+async function organizationsView(main) {
+  let tenants = await api("GET", "/platform/tenants");
+  const list = h("div");
+  main.append(
+    pageHead("Organizations", "Each organization has its own users and settings. Data is never shared between organizations.",
+      h("button", { class: "primary", onclick: () => createDialog() }, "Add organization")),
+    list);
+
+  function draw() {
+    list.replaceChildren(table([
+      { label: "Name", cell: (t) => h("span", { class: "cell-main" }, t.name) },
+      { label: "Users", cell: (t) => String(t.users) },
+      { label: "Status", cell: (t) => t.disabled ? badge("Disabled", "bad") : badge("Active", "ok") },
+      { label: "Created", cell: (t) => fmtDate(t.created_at) },
+      { label: "", className: "actions", cell: (t) => [
+          h("button", { class: "small", onclick: () => editDialog(t) }, "Edit"),
+          h("button", { class: "small danger", onclick: () => deleteTenant(t) }, "Delete"),
+        ] },
+    ], tenants, "No organizations yet. Add one to create its first administrator."));
+  }
+
+  function createDialog() {
+    openDialog("Add organization", (close) => {
+      const form = h("form", null,
+        formError(),
+        field({ label: "Organization name", name: "name", required: true, maxlength: 100 }),
+        h("h3", { class: "subhead" }, "First administrator"),
+        h("p", { class: "muted small mb" }, "This person manages the organization's users and settings."),
+        field({ label: "Name", name: "admin_name", required: true, maxlength: 100 }),
+        field({ label: "Email", name: "admin_email", type: "email", required: true }),
+        tempPasswordField("admin_password", "Temporary password"),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, "Add organization")));
+      return bindForm(form, async (v) => {
+        const t = await api("POST", "/platform/tenants", v);
+        tenants.push(t);
+        tenants.sort((a, b) => a.name.localeCompare(b.name));
+        draw();
+        toast(`${t.name} was added. Share the temporary password with its administrator.`);
+        close();
+      });
+    });
+  }
+
+  function editDialog(t) {
+    openDialog(`Edit ${t.name}`, (close) => {
+      const form = h("form", null,
+        formError(),
+        field({ label: "Organization name", name: "name", required: true, value: t.name, maxlength: 100 }),
+        field({ label: "Disable organization", name: "disabled", type: "checkbox", value: t.disabled,
+          help: "Blocks sign-in for all of its users. Their data is kept." }),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, "Save changes")));
+      return bindForm(form, async (v) => {
+        const updated = await api("PATCH", `/platform/tenants/${t.id}`, v);
+        tenants = tenants.map((x) => (x.id === t.id ? { ...updated, users: t.users } : x));
+        draw();
+        toast("Changes saved.");
+        close();
+      });
+    });
+  }
+
+  function deleteTenant(t) {
+    confirmAction({
+      title: `Delete ${t.name}?`,
+      message: `This permanently deletes the organization, its ${t.users} user(s), their settings and activity log. It cannot be undone.`,
+      confirmLabel: "Delete organization",
+      requireText: t.name,
+      action: async () => {
+        await api("DELETE", `/platform/tenants/${t.id}`);
+        tenants = tenants.filter((x) => x.id !== t.id);
+        draw();
+        toast(`${t.name} was deleted.`);
+      },
+    });
+  }
+
+  draw();
+}
+
+// ---- settings (generated from the server's registry) ----
+
+async function settingsForm(main, path, { onSaved } = {}) {
+  let { defs, values } = await api("GET", path);
+  const form = h("form");
+  const groups = [...new Set(defs.map((d) => d.group))];
+
+  function control(d) {
+    const v = values[d.key];
+    const range = d.type === "int" ? ` Allowed: ${d.min} to ${d.max}.` : "";
+    switch (d.type) {
+      case "bool":
+        return field({ label: d.label, name: d.key, type: "checkbox", value: v, help: d.help });
+      case "int":
+        return field({ label: d.label, name: d.key, type: "number", value: v, min: d.min, max: d.max, required: true, help: d.help + range });
+      case "secret": {
+        const f = field({ label: d.label, name: d.key, type: "password", autocomplete: "new-password",
+          placeholder: v ? "Stored. Type a new value to replace it." : "Not set", help: d.help });
+        f.querySelector("label").append(" ", v ? badge("Stored", "ok") : badge("Not set"));
+        if (v) f.append(field({ label: "Remove the stored value", name: d.key + "__remove", type: "checkbox", value: false }));
+        return f;
+      }
+      default:
+        return field({ label: d.label, name: d.key, type: d.type === "url" ? "url" : "text", value: v,
+          maxlength: d.max || null, required: d.min > 0, help: d.help });
+    }
+  }
+
+  form.append(formError(), ...groups.map((g) => {
+    const card = h("section", { class: "card settings-group" }, h("h2", null, g),
+      defs.filter((d) => d.group === g).map(control));
+    if (defs.some((d) => d.key === "ai.localai_url") && g === "AI") card.append(localAITest(form));
+    return card;
+  }), h("div", { class: "form-actions start mt" }, h("button", { type: "submit", class: "primary" }, "Save settings")));
+
+  bindForm(form, async (v) => {
+    const changes = {};
+    for (const d of defs) {
+      if (d.type === "secret") {
+        if (v[d.key]) changes[d.key] = v[d.key];
+        else if (v[d.key + "__remove"]) changes[d.key] = null;
+      } else if (v[d.key] !== undefined && JSON.stringify(v[d.key]) !== JSON.stringify(values[d.key])) {
+        changes[d.key] = v[d.key];
+      }
+    }
+    if (!Object.keys(changes).length) { toast("Nothing changed."); return; }
+    ({ defs, values } = await api("PUT", path, changes));
+    toast("Settings saved.");
+    if (onSaved) onSaved(values);
+    main.replaceChildren(main.firstChild);
+    await settingsForm(main, path, { onSaved });
+  });
+  main.append(form);
+}
+
+function localAITest(form) {
+  const result = h("p", { class: "result", role: "status" });
+  const btn = h("button", { type: "button", onclick: async () => {
+    const url = form.elements["ai.localai_url"].value;
+    const key = form.elements["ai.localai_api_key"].value;
+    btn.disabled = true;
+    result.className = "result muted";
+    result.textContent = "Testing…";
+    try {
+      const r = await api("POST", "/platform/settings/test-localai", { url, api_key: key || undefined });
+      result.className = "result " + (r.ok ? "ok" : "bad");
+      result.textContent = r.detail;
+    } catch (err) {
+      result.className = "result bad";
+      result.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  } }, "Test connection");
+  return h("div", null, h("div", { class: "toolbar" }, btn,
+    h("span", { class: "muted small" }, "Uses the values in this form, saved or not.")), result);
+}
+
+async function systemSettingsView(main) {
+  main.append(pageHead("System settings", "Apply to the whole instance and every organization."));
+  await settingsForm(main, "/platform/settings", {
+    onSaved: (v) => {
+      state.boot.instance_name = v["instance.name"];
+      document.querySelector(".brand").lastChild.textContent = v["instance.name"];
+      setTitle("System settings");
+    },
+  });
+}
+
+async function tenantSettingsView(main) {
+  main.append(pageHead("Settings", `Apply to ${state.me.tenant_name} only.`));
+  await settingsForm(main, "/admin/settings");
+}
+
+// ---- activity log ----
+
+const ACTION_LABEL = {
+  "setup.completed": "Completed setup",
+  "auth.login": "Signed in",
+  "auth.login_failed": "Failed sign-in",
+  "user.created": "Added user",
+  "user.updated": "Changed user",
+  "user.deleted": "Deleted user",
+  "user.password_reset": "Reset a password",
+  "user.password_changed": "Changed own password",
+  "settings.updated": "Changed settings",
+  "tenant.created": "Added organization",
+  "tenant.updated": "Changed organization",
+  "tenant.deleted": "Deleted organization",
+};
+
+async function activityView(main) {
+  const platform = state.me.role === "platform_admin";
+  const path = platform ? "/platform/audit" : "/admin/audit";
+  let entries = await api("GET", path);
+  main.append(pageHead("Activity",
+    platform ? "Sign-ins and changes across the instance, newest first."
+      : `Sign-ins and changes in ${state.me.tenant_name}, newest first.`));
+  const list = h("div");
+  const more = h("div", { class: "form-actions start mt" });
+  main.append(list, more);
+
+  function draw(hasMore) {
+    list.replaceChildren(table([
+      { label: "When", cell: (e) => fmtDateTime(e.at) },
+      platform ? { label: "Organization", cell: (e) => e.tenant_name || h("span", { class: "muted" }, "Platform") } : null,
+      { label: "Who", cell: (e) => e.actor_email || h("span", { class: "muted" }, "Unknown") },
+      { label: "What", cell: (e) => ACTION_LABEL[e.action] || e.action },
+      { label: "Details", cell: (e) => e.detail || h("span", { class: "muted" }, "None") },
+      { label: "IP address", cell: (e) => e.ip },
+    ].filter(Boolean), entries, "No activity recorded yet."));
+    more.replaceChildren(hasMore ? h("button", { onclick: loadMore }, "Load older entries") : "");
+  }
+
+  async function loadMore() {
+    const older = await api("GET", `${path}?before=${entries[entries.length - 1].id}`);
+    entries = entries.concat(older);
+    draw(older.length === 50);
+  }
+
+  draw(entries.length === 50);
+}
+
+// ---- start ----
+
+async function start() {
+  setAuthErrorHandler(onAuthError);
+  document.addEventListener("click", onLinkClick);
+  window.addEventListener("popstate", render);
+  try {
+    await loadSession();
+  } catch (err) {
+    mount(h("div", { class: "auth" }, h("div", { class: "card" },
+      h("h1", null, "Cannot reach MailDaemon"), h("p", { class: "muted" }, err.message),
+      h("br"), h("button", { onclick: () => location.reload() }, "Try again"))));
+    return;
+  }
+  state.started = true;
+  render();
+}
+
+start();
