@@ -39,6 +39,13 @@ type MailAccount struct {
 	LastSyncOKAt        *time.Time `json:"last_sync_ok_at"`
 	LastSyncError       string     `json:"last_sync_error"`
 	CreatedAt           time.Time  `json:"created_at"`
+	AuthMethod          string     `json:"auth_method"` // "password" or "oauth_microsoft"
+	OAuthRefreshToken   string     `json:"-"`           // sealed
+	OAuthAccessToken    string     `json:"-"`           // sealed
+	OAuthExpiresAt      *time.Time `json:"-"`
+	SaveSentToServer    bool       `json:"save_sent_to_server"`
+	PendingChanges      int        `json:"pending_changes"`       // queued changes not yet applied on the server
+	PendingChangesError string     `json:"pending_changes_error"` // the latest failure, if any
 }
 
 // NewID returns a random UUID (version 4).
@@ -50,16 +57,21 @@ func NewID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-const accountCols = `id, tenant_id, user_id, name, sender_name, email, in_protocol, in_host, in_port, in_security,
-	in_username, in_password, smtp_host, smtp_port, smtp_security, smtp_username, smtp_password,
-	sync_enabled, sync_interval_minutes, sync_requested, last_sync_at, last_sync_ok_at, last_sync_error, created_at`
+const accountCols = `a.id, a.tenant_id, a.user_id, a.name, a.sender_name, a.email, a.in_protocol, a.in_host, a.in_port,
+	a.in_security, a.in_username, a.in_password, a.smtp_host, a.smtp_port, a.smtp_security, a.smtp_username,
+	a.smtp_password, a.sync_enabled, a.sync_interval_minutes, a.sync_requested, a.last_sync_at, a.last_sync_ok_at,
+	a.last_sync_error, a.created_at, a.auth_method, a.oauth_refresh_token, a.oauth_access_token, a.oauth_expires_at,
+	a.save_sent_to_server,
+	(SELECT count(*) FROM mail_ops o WHERE o.account_id = a.id),
+	coalesce((SELECT o.last_error FROM mail_ops o WHERE o.account_id = a.id AND o.last_error <> '' ORDER BY o.id DESC LIMIT 1), '')`
 
 func scanAccount(row interface{ Scan(...any) error }) (*MailAccount, error) {
 	var a MailAccount
 	err := row.Scan(&a.ID, &a.TenantID, &a.UserID, &a.Name, &a.SenderName, &a.Email, &a.InProtocol, &a.InHost,
 		&a.InPort, &a.InSecurity, &a.InUsername, &a.InPassword, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
 		&a.SMTPUsername, &a.SMTPPassword, &a.SyncEnabled, &a.SyncIntervalMinutes, &a.SyncRequested,
-		&a.LastSyncAt, &a.LastSyncOKAt, &a.LastSyncError, &a.CreatedAt)
+		&a.LastSyncAt, &a.LastSyncOKAt, &a.LastSyncError, &a.CreatedAt, &a.AuthMethod, &a.OAuthRefreshToken,
+		&a.OAuthAccessToken, &a.OAuthExpiresAt, &a.SaveSentToServer, &a.PendingChanges, &a.PendingChangesError)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -68,13 +80,18 @@ func scanAccount(row interface{ Scan(...any) error }) (*MailAccount, error) {
 
 // CreateMailAccount inserts a; a.ID must be set (passwords are sealed with it).
 func (t *Tx) CreateMailAccount(a *MailAccount) error {
+	if a.AuthMethod == "" {
+		a.AuthMethod = "password"
+	}
 	return mapErr(t.queryRow(`INSERT INTO mail_accounts (id, tenant_id, user_id, name, sender_name, email,
 		in_protocol, in_host, in_port, in_security, in_username, in_password,
-		smtp_host, smtp_port, smtp_security, smtp_username, smtp_password, sync_enabled, sync_interval_minutes)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING created_at`,
+		smtp_host, smtp_port, smtp_security, smtp_username, smtp_password, sync_enabled, sync_interval_minutes,
+		auth_method, oauth_refresh_token, oauth_access_token, oauth_expires_at, save_sent_to_server)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING created_at`,
 		a.ID, a.TenantID, a.UserID, a.Name, a.SenderName, a.Email, a.InProtocol, a.InHost, a.InPort, a.InSecurity,
 		a.InUsername, a.InPassword, a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.SMTPUsername, a.SMTPPassword,
-		a.SyncEnabled, a.SyncIntervalMinutes).Scan(&a.CreatedAt))
+		a.SyncEnabled, a.SyncIntervalMinutes, a.AuthMethod, a.OAuthRefreshToken, a.OAuthAccessToken, a.OAuthExpiresAt,
+		a.SaveSentToServer).Scan(&a.CreatedAt))
 }
 
 // UpdateMailAccount saves every editable field of a and requests a sync.
@@ -82,29 +99,39 @@ func (t *Tx) UpdateMailAccount(a *MailAccount) error {
 	return mustAffect(t.exec(`UPDATE mail_accounts SET name=$2, sender_name=$3, email=$4, in_protocol=$5,
 		in_host=$6, in_port=$7, in_security=$8, in_username=$9, in_password=$10, smtp_host=$11, smtp_port=$12,
 		smtp_security=$13, smtp_username=$14, smtp_password=$15, sync_enabled=$16, sync_interval_minutes=$17,
+		auth_method=$18, oauth_refresh_token=$19, oauth_access_token=$20, oauth_expires_at=$21, save_sent_to_server=$22,
 		sync_requested=true, last_sync_error='' WHERE id=$1`,
 		a.ID, a.Name, a.SenderName, a.Email, a.InProtocol, a.InHost, a.InPort, a.InSecurity, a.InUsername,
 		a.InPassword, a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.SMTPUsername, a.SMTPPassword,
-		a.SyncEnabled, a.SyncIntervalMinutes))
+		a.SyncEnabled, a.SyncIntervalMinutes, a.AuthMethod, a.OAuthRefreshToken, a.OAuthAccessToken, a.OAuthExpiresAt,
+		a.SaveSentToServer))
+}
+
+// SetOAuthTokens stores refreshed (sealed) tokens.
+func (t *Tx) SetOAuthTokens(id, refresh, access string, expires time.Time) error {
+	_, err := t.exec(`UPDATE mail_accounts SET oauth_refresh_token = $2, oauth_access_token = $3, oauth_expires_at = $4
+		WHERE id = $1`, id, refresh, access, expires)
+	return err
 }
 
 // MailAccountByID finds an account.
 func (t *Tx) MailAccountByID(id string) (*MailAccount, error) {
-	return scanAccount(t.queryRow(`SELECT `+accountCols+` FROM mail_accounts WHERE id = $1`, id))
+	return scanAccount(t.queryRow(`SELECT `+accountCols+` FROM mail_accounts a WHERE a.id = $1`, id))
 }
 
 // ListMailAccounts lists a user's accounts.
 func (t *Tx) ListMailAccounts(userID string) ([]MailAccount, error) {
-	return t.accounts(`SELECT `+accountCols+` FROM mail_accounts WHERE user_id = $1 ORDER BY lower(name)`, userID)
+	return t.accounts(`SELECT `+accountCols+` FROM mail_accounts a WHERE a.user_id = $1 ORDER BY lower(a.name)`, userID)
 }
 
 // DueMailAccounts lists accounts that should sync now.
 func (t *Tx) DueMailAccounts() ([]MailAccount, error) {
-	return t.accounts(`SELECT ` + accountCols + ` FROM mail_accounts a WHERE sync_enabled AND (sync_requested
-		OR last_sync_at IS NULL OR last_sync_at < now() - make_interval(mins => sync_interval_minutes))
+	return t.accounts(`SELECT ` + accountCols + ` FROM mail_accounts a WHERE (a.sync_requested OR (a.sync_enabled AND
+		(a.last_sync_at IS NULL OR a.last_sync_at < now() - make_interval(mins => a.sync_interval_minutes)))
+		OR EXISTS (SELECT 1 FROM mail_ops o WHERE o.account_id = a.id AND o.next_attempt_at <= now()))
 		AND EXISTS (SELECT 1 FROM users u JOIN tenants t ON t.id = u.tenant_id
 			WHERE u.id = a.user_id AND NOT u.disabled AND NOT t.disabled)
-		ORDER BY sync_requested DESC, last_sync_at NULLS FIRST LIMIT 50`)
+		ORDER BY a.sync_requested DESC, a.last_sync_at NULLS FIRST LIMIT 50`)
 }
 
 func (t *Tx) accounts(q string, args ...any) ([]MailAccount, error) {
@@ -156,6 +183,7 @@ type Mailbox struct {
 	Local       bool     `json:"local"`
 	UIDValidity int64    `json:"-"`
 	LastUID     int64    `json:"-"`
+	ModSeq      int64    `json:"-"`
 	Total       int      `json:"total"`
 	Unseen      int      `json:"unseen"`
 }
@@ -167,15 +195,38 @@ func (t *Tx) UpsertMailbox(tenantID, userID string, mb *Mailbox) error {
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 		ON CONFLICT (account_id, remote_name) DO UPDATE SET name = EXCLUDED.name, delimiter = EXCLUDED.delimiter,
 			attributes = EXCLUDED.attributes, role = EXCLUDED.role
-		RETURNING id, uidvalidity, last_uid`,
+		RETURNING id, uidvalidity, last_uid, highest_modseq`,
 		tenantID, userID, mb.AccountID, mb.RemoteName, mb.Name, mb.Delimiter, pq.Array(mb.Attributes), mb.Role, mb.Local,
-	).Scan(&mb.ID, &mb.UIDValidity, &mb.LastUID))
+	).Scan(&mb.ID, &mb.UIDValidity, &mb.LastUID, &mb.ModSeq))
 }
 
 // SetMailboxState stores IMAP sync progress.
 func (t *Tx) SetMailboxState(id string, uidValidity, lastUID int64) error {
 	_, err := t.exec(`UPDATE mailboxes SET uidvalidity = $2, last_uid = $3 WHERE id = $1`, id, uidValidity, lastUID)
 	return err
+}
+
+// SetMailboxModSeq stores the HIGHESTMODSEQ whose flags are known.
+func (t *Tx) SetMailboxModSeq(id string, modseq int64) error {
+	_, err := t.exec(`UPDATE mailboxes SET highest_modseq = $2 WHERE id = $1`, id, modseq)
+	return err
+}
+
+// MailboxByID finds a mailbox.
+func (t *Tx) MailboxByID(id string) (*Mailbox, error) {
+	var mb Mailbox
+	err := t.queryRow(`SELECT id, account_id, remote_name, name, role, local FROM mailboxes WHERE id = $1`, id).
+		Scan(&mb.ID, &mb.AccountID, &mb.RemoteName, &mb.Name, &mb.Role, &mb.Local)
+	return &mb, mapErr(err)
+}
+
+// ServerSentMailbox returns the account's Sent folder on the server, if known.
+func (t *Tx) ServerSentMailbox(accountID string) (*Mailbox, error) {
+	var mb Mailbox
+	err := t.queryRow(`SELECT id, account_id, remote_name, name, role, local FROM mailboxes
+		WHERE account_id = $1 AND role = 'sent' AND NOT local ORDER BY created_at LIMIT 1`, accountID).
+		Scan(&mb.ID, &mb.AccountID, &mb.RemoteName, &mb.Name, &mb.Role, &mb.Local)
+	return &mb, mapErr(err)
 }
 
 // ListMailboxes lists a user's mailboxes with message counts.
@@ -211,11 +262,12 @@ func (t *Tx) HasUID(mailboxID string, uid int64) (bool, error) {
 }
 
 // AdoptBySHA gives an already stored identical message (same mailbox and
-// bytes, without a UID) the new UID, after a UIDVALIDITY change. It reports
-// whether such a message existed.
+// bytes, without a UID) the new UID. That happens after a UIDVALIDITY change,
+// a move, or an upload to the server's Sent folder. It reports whether such a
+// message existed.
 func (t *Tx) AdoptBySHA(mailboxID string, sum []byte, uid int64) (bool, error) {
 	res, err := t.exec(`UPDATE messages SET remote_uid = $3 WHERE id = (
-		SELECT id FROM messages WHERE mailbox_id = $1 AND sha256 = $2 AND (remote_uid IS NULL OR remote_uid <> $3) LIMIT 1)
+		SELECT id FROM messages WHERE mailbox_id = $1 AND sha256 = $2 AND remote_uid IS NULL LIMIT 1)
 		AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id = $1 AND remote_uid = $3)`, mailboxID, sum, uid)
 	if err != nil {
 		return false, err
@@ -231,9 +283,10 @@ func (t *Tx) ClearUIDs(mailboxID string) error {
 	return err
 }
 
-// KnownUIDLs returns the POP3 unique ids already stored in a mailbox.
+// KnownUIDLs returns the POP3 unique ids already stored or deleted in a mailbox.
 func (t *Tx) KnownUIDLs(mailboxID string) (map[string]bool, error) {
-	rows, err := t.query(`SELECT pop3_uidl FROM messages WHERE mailbox_id = $1 AND pop3_uidl IS NOT NULL`, mailboxID)
+	rows, err := t.query(`SELECT pop3_uidl FROM messages WHERE mailbox_id = $1 AND pop3_uidl IS NOT NULL
+		UNION SELECT pop3_uidl FROM message_tombstones WHERE mailbox_id = $1 AND pop3_uidl IS NOT NULL`, mailboxID)
 	if err != nil {
 		return nil, err
 	}
@@ -561,4 +614,148 @@ func (t *Tx) RawMessage(id string) (raw []byte, subject string, err error) {
 // SetSeen marks a message read or unread in MailDaemon.
 func (t *Tx) SetSeen(id string, seen bool) error {
 	return mustAffect(t.exec(`UPDATE messages SET seen = $2 WHERE id = $1`, id, seen))
+}
+
+// ---- write-back and deletion ----
+
+// MessageRef identifies a message on its server.
+type MessageRef struct {
+	ID, AccountID, MailboxID, RemoteName, Protocol string
+	Local                                          bool
+	RemoteUID                                      *int64
+	POP3UIDL                                       *string
+	SHA256                                         []byte
+}
+
+// MessageRef loads where a message lives.
+func (t *Tx) MessageRef(id string) (*MessageRef, error) {
+	var r MessageRef
+	err := t.queryRow(`SELECT m.id, m.account_id, m.mailbox_id, b.remote_name, a.in_protocol, b.local, m.remote_uid,
+		m.pop3_uidl, m.sha256 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+		JOIN mail_accounts a ON a.id = m.account_id WHERE m.id = $1`, id).
+		Scan(&r.ID, &r.AccountID, &r.MailboxID, &r.RemoteName, &r.Protocol, &r.Local, &r.RemoteUID, &r.POP3UIDL, &r.SHA256)
+	return &r, mapErr(err)
+}
+
+// DeleteMessage removes a message and records a tombstone so that it is not
+// downloaded again while it remains on the server.
+func (t *Tx) DeleteMessage(r *MessageRef, tenantID, userID string) error {
+	if !r.Local {
+		if _, err := t.exec(`INSERT INTO message_tombstones (account_id, mailbox_id, tenant_id, user_id, remote_uid, pop3_uidl, sha256)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, r.AccountID, r.MailboxID, tenantID, userID, r.RemoteUID, r.POP3UIDL, r.SHA256); err != nil {
+			return err
+		}
+	}
+	if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN ('seen', 'unseen')`, r.ID); err != nil {
+		return err
+	}
+	return mustAffect(t.exec(`DELETE FROM messages WHERE id = $1`, r.ID))
+}
+
+// Tombstoned reports whether identical bytes were deleted from this account.
+func (t *Tx) Tombstoned(accountID string, sum []byte) (bool, error) {
+	var ok bool
+	err := t.queryRow(`SELECT EXISTS (SELECT 1 FROM message_tombstones WHERE account_id = $1 AND sha256 = $2)`, accountID, sum).Scan(&ok)
+	return ok, err
+}
+
+// MoveMessage moves a message to another mailbox locally. Its UID there is
+// unknown until the server reports it or the next sync matches it.
+func (t *Tx) MoveMessage(id, mailboxID string) error {
+	return mustAffect(t.exec(`UPDATE messages SET mailbox_id = $2, remote_uid = NULL WHERE id = $1`, id, mailboxID))
+}
+
+// SetMessageUID records a message's UID after a move or upload.
+func (t *Tx) SetMessageUID(id string, uid int64) error {
+	_, err := t.exec(`UPDATE messages SET remote_uid = $2 WHERE id = $1
+		AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.mailbox_id = messages.mailbox_id AND x.remote_uid = $2)`, id, uid)
+	return err
+}
+
+// ApplyServerSeen updates read state from the server, except for messages
+// with a change of their own still waiting to be applied.
+func (t *Tx) ApplyServerSeen(mailboxID string, uids []int64, seen []bool) error {
+	_, err := t.exec(`UPDATE messages m SET seen = v.seen FROM unnest($2::bigint[], $3::boolean[]) AS v(uid, seen)
+		WHERE m.mailbox_id = $1 AND m.remote_uid = v.uid AND m.seen <> v.seen
+		AND NOT EXISTS (SELECT 1 FROM mail_ops o WHERE o.message_id = m.id)`, mailboxID, pq.Array(uids), pq.Array(seen))
+	return err
+}
+
+// MailOp is a change to apply on the server.
+type MailOp struct {
+	ID        int64
+	TenantID  string
+	UserID    string
+	AccountID string
+	Kind      string // seen, unseen, delete, move, append
+	MessageID string
+	Mailbox   string
+	RemoteUID *int64
+	POP3UIDL  *string
+	Target    string
+	Raw       []byte
+	Attempts  int
+}
+
+// QueueOp adds a change. A read-state change replaces any earlier pending
+// read-state change of the same message.
+func (t *Tx) QueueOp(op MailOp) error {
+	if op.Kind == "seen" || op.Kind == "unseen" {
+		if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN ('seen', 'unseen') AND attempts = 0`,
+			op.MessageID); err != nil {
+			return err
+		}
+	}
+	_, err := t.exec(`INSERT INTO mail_ops (tenant_id, user_id, account_id, kind, message_id, mailbox, remote_uid, pop3_uidl, target, raw)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, op.TenantID, op.UserID, op.AccountID, op.Kind, nullable(op.MessageID),
+		op.Mailbox, op.RemoteUID, op.POP3UIDL, op.Target, op.Raw)
+	return err
+}
+
+// DueOps lists an account's changes that are due, oldest first.
+func (t *Tx) DueOps(accountID string) ([]MailOp, error) {
+	rows, err := t.query(`SELECT id, tenant_id, user_id, account_id, kind, coalesce(message_id::text, ''), mailbox,
+		remote_uid, pop3_uidl, target, raw, attempts FROM mail_ops
+		WHERE account_id = $1 AND next_attempt_at <= now() ORDER BY id LIMIT 500`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []MailOp
+	for rows.Next() {
+		var o MailOp
+		if err := rows.Scan(&o.ID, &o.TenantID, &o.UserID, &o.AccountID, &o.Kind, &o.MessageID, &o.Mailbox,
+			&o.RemoteUID, &o.POP3UIDL, &o.Target, &o.Raw, &o.Attempts); err != nil {
+			return nil, err
+		}
+		list = append(list, o)
+	}
+	return list, rows.Err()
+}
+
+// OpDone removes an applied change.
+func (t *Tx) OpDone(id int64) error {
+	_, err := t.exec(`DELETE FROM mail_ops WHERE id = $1`, id)
+	return err
+}
+
+// OpFailed records a failure and schedules a retry with exponential backoff
+// (1 minute doubling up to 6 hours).
+func (t *Tx) OpFailed(id int64, msg string) error {
+	_, err := t.exec(`UPDATE mail_ops SET attempts = attempts + 1, last_error = $2,
+		next_attempt_at = now() + least(interval '6 hours', interval '1 minute' * power(2, least(attempts, 12)))
+		WHERE id = $1`, id, msg)
+	return err
+}
+
+// DiscardOps drops every pending change of an account.
+func (t *Tx) DiscardOps(accountID string) error {
+	_, err := t.exec(`DELETE FROM mail_ops WHERE account_id = $1`, accountID)
+	return err
+}
+
+// RetryOps makes every pending change of an account due now.
+func (t *Tx) RetryOps(accountID string) error {
+	_, err := t.exec(`UPDATE mail_ops SET next_attempt_at = now() WHERE account_id = $1`, accountID)
+	return err
 }

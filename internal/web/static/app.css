@@ -535,6 +535,14 @@ textarea {
 
 textarea:focus { outline: none; box-shadow: var(--focus); border-color: var(--accent); }
 
+.choice { display: grid; gap: 1rem; margin-bottom: 1rem; }
+.choice button { width: 100%; }
+.choice p { margin-top: 0.3rem; }
+.small-select { width: auto; min-height: 30px; padding: 0.2rem 0.5rem; font-size: 0.85rem; }
+.ms-card { margin-bottom: 1rem; background: var(--surface-2); }
+.user-code { font-size: 1.2rem; letter-spacing: 0.08em; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.banner p { margin: 0; }
+
 .att-list { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .spacer { flex: 1; }
 .test-results:empty { display: none; }

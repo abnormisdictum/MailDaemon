@@ -17,6 +17,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/mailclient"
 	"github.com/abnormisdictum/maildaemon/internal/mailparse"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
+	"github.com/abnormisdictum/maildaemon/internal/oauth"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
 
@@ -62,7 +63,10 @@ type accountRequest struct {
 	SMTPPassword        *string `json:"smtp_password"`
 	SyncEnabled         bool    `json:"sync_enabled"`
 	SyncIntervalMinutes int     `json:"sync_interval_minutes"`
-	AccountID           string  `json:"account_id"` // test only: use this account's stored passwords
+	AuthMethod          string  `json:"auth_method"`   // "password" (default) or "oauth_microsoft"
+	OAuthFlowID         string  `json:"oauth_flow_id"` // a completed Microsoft sign-in
+	SaveSentToServer    bool    `json:"save_sent_to_server"`
+	AccountID           string  `json:"account_id"` // test only: use this account's stored credentials
 }
 
 func validHost(field, h string) (string, error) {
@@ -116,6 +120,15 @@ func (req *accountRequest) apply(a *store.MailAccount) (inPass, smtpPass *string
 		return nil, nil, badRequest("sync_interval_minutes", "Enter a number of minutes between 1 and 1440.")
 	}
 	a.SyncEnabled, a.SyncIntervalMinutes = req.SyncEnabled, req.SyncIntervalMinutes
+	switch req.AuthMethod {
+	case "", "password":
+		a.AuthMethod = "password"
+	case "oauth_microsoft":
+		a.AuthMethod = "oauth_microsoft"
+	default:
+		return nil, nil, badRequest("auth_method", "Choose password or Microsoft sign-in.")
+	}
+	a.SaveSentToServer = req.SaveSentToServer && a.InProtocol == "imap"
 	for field, pw := range map[string]*string{"in_password": req.InPassword, "smtp_password": req.SMTPPassword} {
 		if pw != nil && len(*pw) > 1024 {
 			return nil, nil, badRequest(field, "The password is too long.")
@@ -169,10 +182,19 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if inPass == nil {
+	empty := ""
+	if a.AuthMethod == "oauth_microsoft" {
+		tok, err := s.takeFlow(req.OAuthFlowID, p.User.ID)
+		if err != nil {
+			return err
+		}
+		inPass, smtpPass = &empty, &empty
+		if err := s.sealTokens(&a, tok); err != nil {
+			return err
+		}
+	} else if inPass == nil {
 		return badRequest("in_password", "Enter the password for the incoming server.")
 	}
-	empty := ""
 	if smtpPass == nil {
 		smtpPass = &empty
 	}
@@ -198,9 +220,24 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) error {
 		if a, err = tx.MailAccountByID(r.PathValue("id")); err != nil {
 			return err
 		}
+		wasOAuth := a.AuthMethod == "oauth_microsoft"
 		inPass, smtpPass, err := req.apply(a)
 		if err != nil {
 			return err
+		}
+		switch {
+		case a.AuthMethod == "oauth_microsoft" && req.OAuthFlowID != "":
+			tok, err := s.takeFlow(req.OAuthFlowID, current(r).User.ID)
+			if err != nil {
+				return err
+			}
+			if err := s.sealTokens(a, tok); err != nil {
+				return err
+			}
+		case a.AuthMethod == "oauth_microsoft" && !wasOAuth:
+			return badRequest("oauth_flow_id", "Sign in with Microsoft before saving.")
+		case a.AuthMethod == "password" && wasOAuth && inPass == nil:
+			return badRequest("in_password", "Enter the password for the incoming server.")
 		}
 		if err := s.seal(a, inPass, smtpPass); err != nil {
 			return err
@@ -260,7 +297,30 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if (inPass == nil || smtpPass == nil) && req.AccountID != "" {
+	var token string
+	if a.AuthMethod == "oauth_microsoft" {
+		if tok := s.peekFlow(req.OAuthFlowID, p.User.ID); tok != nil {
+			token = tok.AccessToken
+		} else if req.AccountID != "" {
+			var stored *store.MailAccount
+			if err := s.withMail(r, func(tx *store.Tx) (err error) {
+				stored, err = tx.MailAccountByID(req.AccountID)
+				return err
+			}); err != nil {
+				return err
+			}
+			if stored.AuthMethod != "oauth_microsoft" {
+				return badRequest("oauth_flow_id", "Sign in with Microsoft first.")
+			}
+			in, _, err := s.sync.Endpoints(r.Context(), stored)
+			if err != nil {
+				return badRequest("oauth_flow_id", err.Error())
+			}
+			token = in.OAuthToken
+		} else {
+			return badRequest("oauth_flow_id", "Sign in with Microsoft first.")
+		}
+	} else if (inPass == nil || smtpPass == nil) && req.AccountID != "" {
 		if err := s.withMail(r, func(tx *store.Tx) error {
 			stored, err := tx.MailAccountByID(req.AccountID)
 			if err != nil {
@@ -303,12 +363,17 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername, Password: str(inPass)}
+		ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername,
+			Password: str(inPass), OAuthToken: token}
 		in = checkIncoming(ctx, dialer, ep, a.InProtocol, maxBytes)
 	}()
 	go func() {
 		defer wg.Done()
-		ep := mailclient.Endpoint{Host: a.SMTPHost, Port: a.SMTPPort, Security: a.SMTPSecurity, Username: a.SMTPUsername, Password: str(smtpPass)}
+		ep := mailclient.Endpoint{Host: a.SMTPHost, Port: a.SMTPPort, Security: a.SMTPSecurity, Username: a.SMTPUsername,
+			Password: str(smtpPass), OAuthToken: token}
+		if token != "" {
+			ep.Username = a.InUsername
+		}
 		if err := mailclient.TestSMTP(ctx, dialer, ep); err != nil {
 			out = checkResult{Detail: err.Error()}
 		} else {
@@ -327,7 +392,7 @@ func checkIncoming(ctx context.Context, d mailclient.Dialer, ep mailclient.Endpo
 			return checkResult{Detail: err.Error()}
 		}
 		defer c.Close()
-		if err := c.Login(ep.Username, ep.Password); err != nil {
+		if err := c.Authenticate(ep); err != nil {
 			return checkResult{Detail: err.Error()}
 		}
 		list, err := c.UIDL()
@@ -341,7 +406,7 @@ func checkIncoming(ctx context.Context, d mailclient.Dialer, ep mailclient.Endpo
 		return checkResult{Detail: err.Error()}
 	}
 	defer c.Close()
-	if err := c.Login(ep.Username, ep.Password); err != nil {
+	if err := c.Authenticate(ep); err != nil {
 		return checkResult{Detail: err.Error()}
 	}
 	boxes, err := c.List()
@@ -417,9 +482,138 @@ func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(w, r, &req); err != nil {
 		return err
 	}
-	if err := s.withMail(r, func(tx *store.Tx) error { return tx.SetSeen(r.PathValue("id"), req.Seen) }); err != nil {
+	p := current(r)
+	queued := false
+	if err := s.withMail(r, func(tx *store.Tx) error {
+		ref, err := tx.MessageRef(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		if err := tx.SetSeen(ref.ID, req.Seen); err != nil {
+			return err
+		}
+		if ref.Local || ref.Protocol != "imap" {
+			return nil // POP3 and MailDaemon-only folders have no read state on a server
+		}
+		kind := "unseen"
+		if req.Seen {
+			kind = "seen"
+		}
+		queued = true
+		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+			Kind: kind, MessageID: ref.ID, Mailbox: ref.RemoteName})
+	}); err != nil {
 		return err
 	}
+	if queued {
+		s.sync.Kick()
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// deleteMessage deletes a message from MailDaemon, and from the server when
+// ?from=server. A tombstone keeps a message that stays on the server from
+// being downloaded again.
+func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) error {
+	p := current(r)
+	from := r.URL.Query().Get("from")
+	if from != "maildaemon" && from != "server" {
+		return badRequest("from", "Choose where to delete the message: from=maildaemon or from=server.")
+	}
+	err := s.withMail(r, func(tx *store.Tx) error {
+		ref, err := tx.MessageRef(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		if from == "server" && ref.Local {
+			return badRequest("from", "This message exists only in MailDaemon.")
+		}
+		if err := tx.DeleteMessage(ref, p.User.TenantID, p.User.ID); err != nil {
+			return err
+		}
+		if from != "server" {
+			return nil
+		}
+		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+			Kind: "delete", Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, POP3UIDL: ref.POP3UIDL})
+	})
+	if err != nil {
+		return err
+	}
+	if from == "server" {
+		s.sync.Kick()
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+type moveRequest struct {
+	MailboxID string `json:"mailbox_id"`
+}
+
+// moveMessage moves a message to another folder of the same IMAP account,
+// locally at once and on the server through the change queue.
+func (s *Server) moveMessage(w http.ResponseWriter, r *http.Request) error {
+	p := current(r)
+	var req moveRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	err := s.withMail(r, func(tx *store.Tx) error {
+		ref, err := tx.MessageRef(r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		target, err := tx.MailboxByID(req.MailboxID)
+		if err != nil {
+			return badRequest("mailbox_id", "Choose a folder to move the message to.")
+		}
+		switch {
+		case ref.Protocol != "imap":
+			return badRequest("mailbox_id", "POP3 accounts have no folders on the server.")
+		case target.AccountID != ref.AccountID:
+			return badRequest("mailbox_id", "Messages can only be moved within the same account.")
+		case ref.Local || target.Local:
+			return badRequest("mailbox_id", "Messages in folders that exist only in MailDaemon cannot be moved.")
+		case target.ID == ref.MailboxID:
+			return badRequest("mailbox_id", "The message is already in that folder.")
+		case ref.RemoteUID == nil:
+			return conflict("mailbox_id", "The message's position on the server is not known yet. Try again after the next sync.")
+		}
+		if err := tx.MoveMessage(ref.ID, target.ID); err != nil {
+			return err
+		}
+		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+			Kind: "move", MessageID: ref.ID, Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, Target: target.RemoteName})
+	})
+	if err != nil {
+		return err
+	}
+	s.sync.Kick()
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// accountChanges discards or retries an account's pending server changes.
+func (s *Server) accountChanges(w http.ResponseWriter, r *http.Request) error {
+	action := r.URL.Query().Get("action")
+	err := s.withMail(r, func(tx *store.Tx) error {
+		if _, err := tx.MailAccountByID(r.PathValue("id")); err != nil {
+			return err
+		}
+		switch action {
+		case "discard":
+			return tx.DiscardOps(r.PathValue("id"))
+		case "retry":
+			return tx.RetryOps(r.PathValue("id"))
+		}
+		return badRequest("action", "Use action=retry or action=discard.")
+	})
+	if err != nil {
+		return err
+	}
+	s.sync.Kick()
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -569,9 +763,9 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return badRequest("", err.Error())
 	}
-	pass, err := s.settings.Sealer.Open(acct.SMTPPassword, mailsync.PasswordContext(acct.ID, "smtp"))
+	_, ep, err := s.sync.Endpoints(r.Context(), acct)
 	if err != nil {
-		return badRequest("", "The stored SMTP password cannot be decrypted. Edit the account and enter it again.")
+		return badRequest("", err.Error())
 	}
 	dialer, _, err := s.sync.Policy(r.Context())
 	if err != nil {
@@ -579,30 +773,209 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	ep := mailclient.Endpoint{Host: acct.SMTPHost, Port: acct.SMTPPort, Security: acct.SMTPSecurity, Username: acct.SMTPUsername, Password: pass}
 	if err := mailclient.Send(ctx, dialer, ep, acct.Email, rcpts, raw); err != nil {
 		return &problem{Status: http.StatusBadGateway, Title: "Not sent", Detail: "The message was not sent: " + err.Error()}
 	}
 
-	// Keep a copy of exactly what was sent.
-	var id string
+	// Keep a copy of exactly what was sent: in the server's Sent folder when the
+	// account asks for that (uploaded through the change queue), otherwise in
+	// MailDaemon's own "Sent from MailDaemon" folder.
+	var id, where string
 	err = s.withMail(r, func(tx *store.Tx) error {
-		mb := store.Mailbox{AccountID: acct.ID, RemoteName: "maildaemon:sent", Name: "Sent from MailDaemon",
-			Role: "sent", Local: true, Attributes: []string{}}
-		if err := tx.UpsertMailbox(p.User.TenantID, p.User.ID, &mb); err != nil {
-			return err
+		var mb *store.Mailbox
+		upload := false
+		if acct.SaveSentToServer && acct.InProtocol == "imap" {
+			if sent, err := tx.ServerSentMailbox(acct.ID); err == nil {
+				mb, upload = sent, true
+			}
 		}
+		if mb == nil {
+			mb = &store.Mailbox{AccountID: acct.ID, RemoteName: "maildaemon:sent", Name: "Sent from MailDaemon",
+				Role: "sent", Local: true, Attributes: []string{}}
+			if err := tx.UpsertMailbox(p.User.TenantID, p.User.ID, mb); err != nil {
+				return err
+			}
+		}
+		where = mb.Name
 		now := time.Now().UTC()
 		var err error
 		id, err = tx.StoreMessage(store.NewMessage{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: acct.ID,
 			MailboxID: mb.ID, InternalDate: &now, Seen: true}, mailparse.Parse(raw))
-		return err
+		if err != nil || !upload {
+			return err
+		}
+		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: acct.ID,
+			Kind: "append", MessageID: id, Mailbox: mb.RemoteName, Raw: raw})
 	})
 	if err != nil {
 		s.log.Error("message sent but the copy could not be stored", "err", err)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warning": "Sent, but the copy could not be saved."})
 		return nil
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+	s.sync.Kick()
+	resp := map[string]any{"ok": true, "id": id, "saved_in": where}
+	if acct.SaveSentToServer && where == "Sent from MailDaemon" {
+		resp["warning"] = "Sent. No Sent folder is known on the server yet, so the copy was kept in “Sent from MailDaemon” only."
+	}
+	writeJSON(w, http.StatusOK, resp)
+	return nil
+}
+
+// ---- Microsoft sign-in (device code flow) ----
+
+type oauthFlow struct {
+	userID   string
+	device   string
+	interval time.Duration
+	nextPoll time.Time
+	expires  time.Time
+	token    *oauth.Token
+}
+
+type flowStore struct {
+	mu    sync.Mutex
+	flows map[string]*oauthFlow
+}
+
+func (s *Server) flowsMap() *flowStore {
+	s.flowOnce.Do(func() { s.flows = &flowStore{flows: map[string]*oauthFlow{}} })
+	return s.flows
+}
+
+func (s *Server) providers(w http.ResponseWriter, r *http.Request) error {
+	m, err := s.sync.Microsoft(r.Context())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"microsoft": m.ClientID != ""})
+	return nil
+}
+
+func (s *Server) startMicrosoft(w http.ResponseWriter, r *http.Request) error {
+	p := current(r)
+	if _, err := mailScope(p); err != nil {
+		return err
+	}
+	m, err := s.sync.Microsoft(r.Context())
+	if err != nil {
+		return err
+	}
+	dc, err := m.StartDeviceCode(r.Context())
+	if err != nil {
+		return &problem{Status: http.StatusBadGateway, Title: "Microsoft sign-in failed", Detail: err.Error()}
+	}
+	fs := s.flowsMap()
+	fs.mu.Lock()
+	now := time.Now()
+	for id, f := range fs.flows {
+		if now.After(f.expires) {
+			delete(fs.flows, id)
+		}
+	}
+	id := store.NewID()
+	fs.flows[id] = &oauthFlow{userID: p.User.ID, device: dc.DeviceCode, interval: time.Duration(dc.Interval) * time.Second,
+		nextPoll: now.Add(time.Duration(dc.Interval) * time.Second), expires: now.Add(time.Duration(dc.ExpiresIn) * time.Second)}
+	fs.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"flow_id": id, "user_code": dc.UserCode,
+		"verification_uri": dc.VerificationURI, "expires_in": dc.ExpiresIn, "interval": dc.Interval})
+	return nil
+}
+
+type pollRequest struct {
+	FlowID string `json:"flow_id"`
+}
+
+func (s *Server) pollMicrosoft(w http.ResponseWriter, r *http.Request) error {
+	p := current(r)
+	var req pollRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	fs := s.flowsMap()
+	fs.mu.Lock()
+	f, ok := fs.flows[req.FlowID]
+	if !ok || f.userID != p.User.ID {
+		fs.mu.Unlock()
+		return notFound()
+	}
+	now := time.Now()
+	switch {
+	case f.token != nil:
+		email := f.token.Email
+		fs.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"status": "done", "email": email})
+		return nil
+	case now.After(f.expires):
+		delete(fs.flows, req.FlowID)
+		fs.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"status": "expired", "detail": "The code expired. Start the sign-in again."})
+		return nil
+	case now.Before(f.nextPoll):
+		fs.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]string{"status": "pending"})
+		return nil
+	}
+	f.nextPoll = now.Add(f.interval)
+	device := f.device
+	fs.mu.Unlock()
+
+	m, err := s.sync.Microsoft(r.Context())
+	if err != nil {
+		return err
+	}
+	tok, err := m.PollDeviceCode(r.Context(), device)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	switch {
+	case errors.Is(err, oauth.ErrPending):
+		writeJSON(w, http.StatusOK, map[string]string{"status": "pending"})
+	case errors.Is(err, oauth.ErrSlowDown):
+		f.interval += 5 * time.Second
+		writeJSON(w, http.StatusOK, map[string]string{"status": "pending"})
+	case err != nil:
+		delete(fs.flows, req.FlowID)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "error", "detail": err.Error()})
+	default:
+		f.token = tok
+		f.expires = time.Now().Add(15 * time.Minute) // time left to save the account
+		writeJSON(w, http.StatusOK, map[string]string{"status": "done", "email": tok.Email})
+	}
+	return nil
+}
+
+// peekFlow returns a completed sign-in's token without consuming it.
+func (s *Server) peekFlow(id, userID string) *oauth.Token {
+	fs := s.flowsMap()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if f, ok := fs.flows[id]; ok && f.userID == userID && f.token != nil && time.Now().Before(f.expires) {
+		return f.token
+	}
+	return nil
+}
+
+// takeFlow consumes a completed sign-in.
+func (s *Server) takeFlow(id, userID string) (*oauth.Token, error) {
+	tok := s.peekFlow(id, userID)
+	if tok == nil {
+		return nil, badRequest("oauth_flow_id", "Sign in with Microsoft first (the sign-in is valid for 15 minutes).")
+	}
+	fs := s.flowsMap()
+	fs.mu.Lock()
+	delete(fs.flows, id)
+	fs.mu.Unlock()
+	return tok, nil
+}
+
+func (s *Server) sealTokens(a *store.MailAccount, tok *oauth.Token) error {
+	var err error
+	if a.OAuthRefreshToken, err = s.settings.Sealer.Seal(tok.RefreshToken, mailsync.PasswordContext(a.ID, "oauth_refresh")); err != nil {
+		return err
+	}
+	if a.OAuthAccessToken, err = s.settings.Sealer.Seal(tok.AccessToken, mailsync.PasswordContext(a.ID, "oauth_access")); err != nil {
+		return err
+	}
+	exp := tok.Expires
+	a.OAuthExpiresAt = &exp
 	return nil
 }

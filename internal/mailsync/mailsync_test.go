@@ -21,6 +21,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/abnormisdictum/maildaemon/internal/mailparse"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -71,11 +72,23 @@ func testStore(t *testing.T) (*store.Store, *sql.DB) {
 
 func mustURL(s string) *url.URL { u, _ := url.Parse(s); return u }
 
-// fakeIMAP serves messages (uid -> raw) under a UIDVALIDITY.
+// fakeIMAP is a small in-memory IMAP server with folders, flags, MOVE,
+// UIDPLUS and APPEND.
 type fakeIMAP struct {
 	mu          sync.Mutex
 	uidValidity int
-	messages    map[int]string
+	nextUID     int
+	boxes       map[string]map[int]string          // folder -> uid -> raw
+	flags       map[string]map[int]map[string]bool // folder -> uid -> flags
+}
+
+func newFake(inbox map[int]string) *fakeIMAP {
+	f := &fakeIMAP{uidValidity: 1, nextUID: 1000, boxes: map[string]map[int]string{"INBOX": inbox, "Archive": {}, "Sent": {}},
+		flags: map[string]map[int]map[string]bool{"INBOX": {}, "Archive": {}, "Sent": {}}}
+	for uid := range inbox {
+		f.flags["INBOX"][uid] = map[string]bool{`\Seen`: true}
+	}
+	return f
 }
 
 func (f *fakeIMAP) serve(t *testing.T) int {
@@ -96,10 +109,23 @@ func (f *fakeIMAP) serve(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
+func unquote(s string) string { return strings.Trim(strings.TrimSpace(s), `"`) }
+
+func flagList(m map[string]bool) string {
+	var out []string
+	for k, v := range m {
+		if v {
+			out = append(out, k)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 func (f *fakeIMAP) handle(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
 	fmt.Fprint(c, "* OK ready\r\n")
+	box := ""
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -107,35 +133,81 @@ func (f *fakeIMAP) handle(c net.Conn) {
 		}
 		tag, cmd, _ := strings.Cut(strings.TrimRight(line, "\r\n"), " ")
 		f.mu.Lock()
+		msgs := f.boxes[box]
 		switch {
 		case cmd == "CAPABILITY":
-			fmt.Fprintf(c, "* CAPABILITY IMAP4rev1\r\n%s OK\r\n", tag)
+			fmt.Fprintf(c, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "LOGIN "):
 			fmt.Fprintf(c, "%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "LIST "):
-			fmt.Fprintf(c, "* LIST () \"/\" INBOX\r\n* LIST (\\All) \"/\" \"All Mail\"\r\n%s OK\r\n", tag)
-		case strings.HasPrefix(cmd, "EXAMINE "):
-			fmt.Fprintf(c, "* %d EXISTS\r\n* OK [UIDVALIDITY %d]\r\n%s OK\r\n", len(f.messages), f.uidValidity, tag)
+			fmt.Fprintf(c, "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Archive\r\n* LIST (\\Sent) \"/\" Sent\r\n* LIST (\\All) \"/\" \"All Mail\"\r\n%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "EXAMINE "), strings.HasPrefix(cmd, "SELECT "):
+			_, name, _ := strings.Cut(cmd, " ")
+			box = unquote(name)
+			fmt.Fprintf(c, "* %d EXISTS\r\n* OK [UIDVALIDITY %d]\r\n%s OK\r\n", len(f.boxes[box]), f.uidValidity, tag)
 		case strings.HasPrefix(cmd, "UID SEARCH UID "):
 			var from int
 			fmt.Sscanf(strings.TrimPrefix(cmd, "UID SEARCH UID "), "%d:*", &from)
 			var ids []string
-			for uid := range f.messages {
+			for uid := range msgs {
 				if uid >= from {
 					ids = append(ids, fmt.Sprint(uid))
 				}
 			}
 			fmt.Fprintf(c, "* SEARCH %s\r\n%s OK\r\n", strings.Join(ids, " "), tag)
 		case strings.HasPrefix(cmd, "UID FETCH ") && strings.Contains(cmd, "RFC822.SIZE"):
-			for uid, raw := range f.messages {
-				fmt.Fprintf(c, "* %d FETCH (UID %d RFC822.SIZE %d FLAGS (\\Seen) INTERNALDATE \"07-Dec-2026 10:00:00 +0000\")\r\n", uid, uid, len(raw))
+			for uid, raw := range msgs {
+				fmt.Fprintf(c, "* 1 FETCH (UID %d RFC822.SIZE %d FLAGS (%s) INTERNALDATE \"07-Dec-2026 10:00:00 +0000\")\r\n", uid, len(raw), flagList(f.flags[box][uid]))
+			}
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case cmd == "UID FETCH 1:* (UID FLAGS)":
+			for uid := range msgs {
+				fmt.Fprintf(c, "* 1 FETCH (UID %d FLAGS (%s))\r\n", uid, flagList(f.flags[box][uid]))
 			}
 			fmt.Fprintf(c, "%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "UID FETCH "):
 			var uid int
 			fmt.Sscanf(strings.TrimPrefix(cmd, "UID FETCH "), "%d", &uid)
-			raw := f.messages[uid]
-			fmt.Fprintf(c, "* %d FETCH (UID %d BODY[] {%d}\r\n%s)\r\n%s OK\r\n", uid, uid, len(raw), raw, tag)
+			raw := msgs[uid]
+			fmt.Fprintf(c, "* 1 FETCH (UID %d BODY[] {%d}\r\n%s)\r\n%s OK\r\n", uid, len(raw), raw, tag)
+		case strings.HasPrefix(cmd, "UID STORE "):
+			var uid int
+			var op, flag string
+			fmt.Sscanf(strings.TrimPrefix(cmd, "UID STORE "), "%d %s (%s", &uid, &op, &flag)
+			flag = strings.TrimSuffix(flag, ")")
+			if f.flags[box][uid] == nil {
+				f.flags[box][uid] = map[string]bool{}
+			}
+			f.flags[box][uid][flag] = strings.HasPrefix(op, "+")
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "UID EXPUNGE "):
+			var uid int
+			fmt.Sscanf(strings.TrimPrefix(cmd, "UID EXPUNGE "), "%d", &uid)
+			if f.flags[box][uid]["\\Deleted"] {
+				delete(f.boxes[box], uid)
+			}
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "UID MOVE "):
+			var uid int
+			fmt.Sscanf(strings.TrimPrefix(cmd, "UID MOVE "), "%d", &uid)
+			target := unquote(cmd[strings.Index(cmd, " \"")+1:])
+			f.nextUID++
+			f.boxes[target][f.nextUID] = msgs[uid]
+			f.flags[target][f.nextUID] = f.flags[box][uid]
+			delete(f.boxes[box], uid)
+			fmt.Fprintf(c, "* OK [COPYUID %d %d %d] moved\r\n%s OK\r\n", f.uidValidity, uid, f.nextUID, tag)
+		case strings.HasPrefix(cmd, "APPEND "):
+			var n int
+			fmt.Sscanf(cmd[strings.LastIndex(cmd, "{"):], "{%d}", &n)
+			target := unquote(strings.Fields(cmd)[1])
+			fmt.Fprint(c, "+ go\r\n")
+			data := make([]byte, n)
+			io.ReadFull(r, data)
+			r.ReadString('\n')
+			f.nextUID++
+			f.boxes[target][f.nextUID] = string(data)
+			f.flags[target][f.nextUID] = map[string]bool{`\Seen`: true}
+			fmt.Fprintf(c, "%s OK [APPENDUID %d %d] appended\r\n", tag, f.uidValidity, f.nextUID)
 		case cmd == "LOGOUT":
 			fmt.Fprintf(c, "* BYE\r\n%s OK\r\n", tag)
 			f.mu.Unlock()
@@ -163,7 +235,7 @@ func TestSyncStoresEverything(t *testing.T) {
 	w := New(slog.New(slog.NewTextHandler(io.Discard, nil)), st, set)
 	w.allowLoopback = true
 
-	fake := &fakeIMAP{uidValidity: 1, messages: map[int]string{1: awkward, 2: "Subject: plain\r\n\r\nhello\r\n"}}
+	fake := newFake(map[int]string{1: awkward, 2: "Subject: plain\r\n\r\nhello\r\n"})
 	port := fake.serve(t)
 
 	var acct *store.MailAccount
@@ -244,7 +316,7 @@ func TestSyncStoresEverything(t *testing.T) {
 	// After a UIDVALIDITY change the same messages are matched, not duplicated.
 	fake.mu.Lock()
 	fake.uidValidity = 2
-	fake.messages = map[int]string{101: awkward, 102: "Subject: plain\r\n\r\nhello\r\n", 103: "Subject: new\r\n\r\nnew\r\n"}
+	fake.boxes["INBOX"] = map[int]string{101: awkward, 102: "Subject: plain\r\n\r\nhello\r\n", 103: "Subject: new\r\n\r\nnew\r\n"}
 	fake.mu.Unlock()
 	w.syncAccount(ctx, *acct)
 	if m2, h2 := count(); m2 != 3 || h2 <= h1 {
@@ -282,5 +354,194 @@ func TestSyncStoresEverything(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// setupAccount creates a tenant, a user and an IMAP account for port.
+func setupAccount(t *testing.T, st *store.Store, sealer *seal.Sealer, port int) *store.MailAccount {
+	t.Helper()
+	var acct *store.MailAccount
+	err := st.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) error {
+		tn, err := tx.CreateTenant("W")
+		if err != nil {
+			return err
+		}
+		u := store.User{TenantID: tn.ID, Email: "w@t.test", Name: "W", Role: store.RoleUser, PasswordHash: "x"}
+		if err := tx.CreateUser(&u); err != nil {
+			return err
+		}
+		id := store.NewID()
+		pw, _ := sealer.Seal("secret", PasswordContext(id, "in"))
+		acct = &store.MailAccount{ID: id, TenantID: tn.ID, UserID: u.ID, Name: "W", Email: "w@t.test",
+			InProtocol: "imap", InHost: "127.0.0.1", InPort: port, InSecurity: "none", InUsername: "w",
+			InPassword: pw, SMTPHost: "127.0.0.1", SMTPPort: 25, SMTPSecurity: "none", SyncEnabled: true,
+			SyncIntervalMinutes: 5, AuthMethod: "password"}
+		return tx.CreateMailAccount(acct)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return acct
+}
+
+func TestWriteBack(t *testing.T) {
+	st, sdb := testStore(t)
+	ctx := context.Background()
+	sealer, _ := seal.New(make([]byte, 32))
+	w := New(slog.New(slog.NewTextHandler(io.Discard, nil)), st, &settings.Service{Sealer: sealer})
+	w.allowLoopback = true
+
+	keep := "Subject: keep\r\n\r\nkeep me\r\n"
+	gone := "Subject: gone\r\n\r\ndelete me\r\n"
+	mover := "Subject: move\r\n\r\nmove me\r\n"
+	fake := newFake(map[int]string{1: keep, 2: gone, 3: mover})
+	acct := setupAccount(t, st, sealer, fake.serve(t))
+	scope := store.UserScope(acct.TenantID, acct.UserID)
+
+	sync := func() {
+		t.Helper()
+		var a *store.MailAccount
+		st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) { a, err = tx.MailAccountByID(acct.ID); return err })
+		w.syncAccount(ctx, *a)
+		var pending int
+		var lastErr string
+		sdb.QueryRow(`SELECT count(*), coalesce(max(last_error), '') FROM mail_ops`).Scan(&pending, &lastErr)
+		if pending != 0 {
+			t.Fatalf("%d change(s) not applied: %s", pending, lastErr)
+		}
+	}
+	idOf := func(subject string) string {
+		var id string
+		sdb.QueryRow(`SELECT id FROM messages WHERE subject = $1`, subject).Scan(&id)
+		return id
+	}
+	inServer := func(box, raw string) bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		for _, v := range fake.boxes[box] {
+			if v == raw {
+				return true
+			}
+		}
+		return false
+	}
+	queue := func(fn func(tx *store.Tx, ref *store.MessageRef) error, subject string) {
+		t.Helper()
+		if err := st.Tx(ctx, scope, func(tx *store.Tx) error {
+			ref, err := tx.MessageRef(idOf(subject))
+			if err != nil {
+				return err
+			}
+			return fn(tx, ref)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := func(ref *store.MessageRef, kind string) store.MailOp {
+		return store.MailOp{TenantID: acct.TenantID, UserID: acct.UserID, AccountID: acct.ID, Kind: kind,
+			MessageID: ref.ID, Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID}
+	}
+
+	sync()
+
+	// Read state: MailDaemon -> server.
+	queue(func(tx *store.Tx, ref *store.MessageRef) error {
+		if err := tx.SetSeen(ref.ID, false); err != nil {
+			return err
+		}
+		return tx.QueueOp(op(ref, "unseen"))
+	}, "keep")
+	sync()
+	fake.mu.Lock()
+	seenOnServer := fake.flags["INBOX"][1][`\Seen`]
+	fake.mu.Unlock()
+	if seenOnServer {
+		t.Fatal("unread was not written to the server")
+	}
+
+	// Read state: server -> MailDaemon.
+	fake.mu.Lock()
+	fake.flags["INBOX"][1][`\Seen`] = true
+	fake.mu.Unlock()
+	sync()
+	var seen bool
+	sdb.QueryRow(`SELECT seen FROM messages WHERE subject = 'keep'`).Scan(&seen)
+	if !seen {
+		t.Fatal("read state from the server was not applied")
+	}
+
+	// Delete from MailDaemon only: stays on the server, never downloaded again.
+	queue(func(tx *store.Tx, ref *store.MessageRef) error {
+		return tx.DeleteMessage(ref, acct.TenantID, acct.UserID)
+	}, "keep")
+	sync()
+	if idOf("keep") != "" || !inServer("INBOX", keep) {
+		t.Fatal("local-only delete: message must be gone locally and kept on the server")
+	}
+
+	// Delete from the server too.
+	queue(func(tx *store.Tx, ref *store.MessageRef) error {
+		if err := tx.DeleteMessage(ref, acct.TenantID, acct.UserID); err != nil {
+			return err
+		}
+		o := op(ref, "delete")
+		o.MessageID = ""
+		return tx.QueueOp(o)
+	}, "gone")
+	sync()
+	if idOf("gone") != "" || inServer("INBOX", gone) {
+		t.Fatal("server delete: message must be gone locally and on the server")
+	}
+
+	// Move to another folder: the new UID is recorded and no duplicate appears.
+	var archiveID string
+	sdb.QueryRow(`SELECT id FROM mailboxes WHERE remote_name = 'Archive'`).Scan(&archiveID)
+	queue(func(tx *store.Tx, ref *store.MessageRef) error {
+		if err := tx.MoveMessage(ref.ID, archiveID); err != nil {
+			return err
+		}
+		o := op(ref, "move")
+		o.Target = "Archive"
+		return tx.QueueOp(o)
+	}, "move")
+	sync()
+	sync()
+	var moved int
+	var movedUID sql.NullInt64
+	sdb.QueryRow(`SELECT count(*), max(remote_uid) FROM messages WHERE subject = 'move' AND mailbox_id = $1`, archiveID).Scan(&moved, &movedUID)
+	if moved != 1 || !movedUID.Valid || !inServer("Archive", mover) || inServer("INBOX", mover) {
+		t.Fatalf("move: %d local copies (uid %v)", moved, movedUID)
+	}
+
+	// Upload a sent message to the server's Sent folder.
+	var sentID string
+	sdb.QueryRow(`SELECT id FROM mailboxes WHERE remote_name = 'Sent'`).Scan(&sentID)
+	sent := "Subject: sent\r\n\r\nsent from MailDaemon\r\n"
+	if err := st.Tx(ctx, scope, func(tx *store.Tx) error {
+		id, err := tx.StoreMessage(store.NewMessage{TenantID: acct.TenantID, UserID: acct.UserID, AccountID: acct.ID,
+			MailboxID: sentID, Seen: true}, mailparse.Parse([]byte(sent)))
+		if err != nil {
+			return err
+		}
+		return tx.QueueOp(store.MailOp{TenantID: acct.TenantID, UserID: acct.UserID, AccountID: acct.ID,
+			Kind: "append", MessageID: id, Mailbox: "Sent", Raw: []byte(sent)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	sync()
+	var copies int
+	sdb.QueryRow(`SELECT count(*) FROM messages WHERE subject = 'sent' AND remote_uid IS NOT NULL`).Scan(&copies)
+	if copies != 1 || !inServer("Sent", sent) {
+		t.Fatalf("append: %d local copies with a UID", copies)
+	}
+
+	// After a UIDVALIDITY reset, the message deleted only in MailDaemon still stays deleted.
+	fake.mu.Lock()
+	fake.uidValidity = 9
+	fake.mu.Unlock()
+	sync()
+	if idOf("keep") != "" {
+		t.Fatal("a message deleted in MailDaemon was downloaded again after a UIDVALIDITY reset")
 	}
 }

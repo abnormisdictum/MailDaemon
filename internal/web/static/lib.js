@@ -88,7 +88,7 @@ export function field(opts) {
         h("span", { class: "error", id: errId })));
   }
   if (opts.type === "select") {
-    input = h("select", common, opts.options.map(([v, l]) => h("option", { value: v }, l)));
+    input = h("select", common, opts.options.map(([v, l, off]) => h("option", { value: v, disabled: !!off }, l)));
     input.value = opts.value ?? "";
   } else {
     input = h("input", {

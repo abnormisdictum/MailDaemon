@@ -69,7 +69,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…` | Signed-in users |
 | Organization | `/admin/users…`, `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…`, `/platform/settings…`, `/platform/audit` | Platform administrators |
-| Mail | `/mail/accounts…`, `/mail/mailboxes`, `/mail/messages…`, `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
+| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`), `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
 
 Security measures:
 
@@ -91,10 +91,45 @@ Security measures:
 MailDaemon is a mail client. Each user adds their existing accounts:
 - **Downloading:** IMAP downloads every folder; POP3 downloads the inbox.
 - **Sending:** through each account's own SMTP server.
-- **Read-only:** IMAP folders are opened read-only and fetched with
-  `BODY.PEEK`, so messages stay unread on the server. POP3 never deletes.
-- **Deletions:** messages deleted on the server are kept in MailDaemon.
 - **Gmail:** "All Mail" is skipped because it only duplicates other folders.
+- **Deleted on the server:** messages deleted on the server are kept in
+  MailDaemon.
+
+**What reaches the server.** Downloading never changes anything on the
+server. These actions do:
+- **Read state:** read/unread syncs in both directions (IMAP). With
+  CONDSTORE, flags are fetched only when something changed.
+- **Move:** moving between folders of the same account (IMAP `MOVE`, or
+  `COPY` + `UIDPLUS`).
+- **Delete:** MailDaemon always asks where to delete.
+  - *MailDaemon only:* the message stays on the server. A tombstone (no
+    content) stops it from being downloaded again, even after a UIDVALIDITY
+    reset.
+  - *MailDaemon and the server:* IMAP `UID EXPUNGE` of that one message, or
+    POP3 `DELE`.
+- **Sent copies:** optionally uploaded to the server's Sent folder (IMAP
+  `APPEND`), set per account.
+
+These changes are queued (`mail_ops`), applied in order at the next sync
+(which starts right away), and retried with backoff when the server is
+unavailable. The account shows pending changes and errors, with *Retry now*
+and *Discard*.
+
+**Microsoft 365 / Outlook.com** use Microsoft sign-in (OAuth 2.0 device
+code flow, SASL XOAUTH2), because Microsoft no longer accepts passwords for
+IMAP, POP3 and SMTP. The user enters a short code at microsoft.com/devicelogin,
+so no redirect URL is needed and it works on a plain-HTTP LAN address.
+
+To set it up once, as platform administrator:
+1. In the Azure portal, go to *Microsoft Entra ID → App registrations → New
+   registration*.
+2. Set *Allow public client flows* to **Yes**.
+3. Add the delegated permissions `IMAP.AccessAsUser.All`,
+   `POP.AccessAsUser.All`, `SMTP.Send` and `offline_access`.
+4. Paste the app's *Application (client) ID* into *System settings → Microsoft
+   sign-in*.
+
+Tokens are stored encrypted and refreshed automatically.
 
 **Storage is lossless.** Each message's exact bytes are stored in
 `messages.raw`, and everything else is derived from them:

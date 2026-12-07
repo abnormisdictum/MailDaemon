@@ -27,6 +27,14 @@ type Endpoint struct {
 	Security string
 	Username string
 	Password string
+	// OAuthToken, when set, signs in with SASL XOAUTH2 (Microsoft) instead
+	// of the password.
+	OAuthToken string
+}
+
+// xoauth2 returns the SASL XOAUTH2 initial response.
+func xoauth2(user, token string) []byte {
+	return []byte("user=" + user + "\x01auth=Bearer " + token + "\x01\x01")
 }
 
 // Dialer opens connections. It refuses loopback and link-local addresses

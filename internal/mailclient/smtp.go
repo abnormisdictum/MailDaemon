@@ -84,6 +84,17 @@ func smtpConnect(ctx context.Context, d Dialer, ep Endpoint) (*smtp.Client, erro
 			return nil, fmt.Errorf("STARTTLS failed: %w", err)
 		}
 	}
+	if ep.OAuthToken != "" {
+		if ep.Security == SecurityNone {
+			c.Close()
+			return nil, errors.New("refusing to send a sign-in token over an unencrypted connection; choose SSL/TLS or STARTTLS")
+		}
+		if err := c.Auth(xoauth2Auth{ep.Username, ep.OAuthToken}); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("sign-in failed: %w", err)
+		}
+		return c, nil
+	}
 	if ep.Username != "" {
 		if ep.Security == SecurityNone {
 			c.Close()
@@ -110,6 +121,24 @@ func smtpConnect(ctx context.Context, d Dialer, ep Endpoint) (*smtp.Client, erro
 		}
 	}
 	return c, nil
+}
+
+// xoauth2Auth implements SASL XOAUTH2 for SMTP.
+type xoauth2Auth struct{ user, token string }
+
+func (a xoauth2Auth) Start(s *smtp.ServerInfo) (string, []byte, error) {
+	if !s.TLS {
+		return "", nil, errors.New("unencrypted connection")
+	}
+	return "XOAUTH2", xoauth2(a.user, a.token), nil
+}
+
+// Next answers an error challenge with an empty response, as XOAUTH2 requires.
+func (a xoauth2Auth) Next(_ []byte, more bool) ([]byte, error) {
+	if more {
+		return []byte{}, nil
+	}
+	return nil, nil
 }
 
 // loginAuth implements the widely used (non-standard) AUTH LOGIN mechanism.

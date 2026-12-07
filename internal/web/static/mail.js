@@ -27,7 +27,7 @@ const ROLE_ORDER = { inbox: 0, drafts: 1, sent: 2, archive: 3, junk: 4, trash: 5
 export async function mailView(main) {
   const st = {
     accounts: [], mailboxes: [], mailbox: null, q: "",
-    messages: [], next: "", open: null, timer: null,
+    messages: [], next: "", open: null, timer: null, providers: { microsoft: false },
   };
   const sidebar = h("aside", { class: "mail-side", "aria-label": "Folders" });
   const listPane = h("section", { class: "mail-list", "aria-label": "Messages" });
@@ -38,16 +38,25 @@ export async function mailView(main) {
 
   async function loadSidebar() {
     [st.accounts, st.mailboxes] = await Promise.all([api("GET", "/mail/accounts"), api("GET", "/mail/mailboxes")]);
+    selectDefault();
+    drawSidebar();
+  }
+
+  function selectDefault() {
     if (st.mailbox === null) {
       const inbox = st.mailboxes.find((m) => m.role === "inbox");
       st.mailbox = inbox ? inbox.id : "";
     }
-    drawSidebar();
   }
 
   // ---- sidebar ----
 
   function syncStatus(a) {
+    if (a.pending_changes_error) {
+      return h("span", { class: "small bad-text", title: a.pending_changes_error },
+        `${a.pending_changes} change(s) not applied on the server: ${a.pending_changes_error}`);
+    }
+    if (a.pending_changes) return h("span", { class: "muted small" }, `${a.pending_changes} change(s) waiting for the server`);
     if (a.sync_requested) return h("span", { class: "muted small" }, "Syncing…");
     if (a.last_sync_error) {
       const warnOnly = a.last_sync_error.startsWith("Skipped");
@@ -205,8 +214,10 @@ export async function mailView(main) {
           if (row) row.seen = false;
           if (folder) folder.unseen++;
           drawSidebar(); drawList();
-          toast("Marked as unread.");
+          toast(account?.in_protocol === "imap" && !folder?.local ? "Marked as unread, here and on the server." : "Marked as unread.");
         } }, "Mark unread"),
+        moveControl(m, account, folder),
+        h("button", { class: "small danger", onclick: () => deleteMessage(m, account, folder) }, "Delete"),
         h("a", { class: "btn small", href: `/api/v1/mail/messages/${m.id}/raw`, download: "" }, "Download original")),
       h("article", { class: "message" },
         h("h2", { class: "msg-subject" }, m.subject || "(no subject)"),
@@ -239,6 +250,70 @@ export async function mailView(main) {
             h("td", null, [p.content_type, p.charset && `charset ${p.charset}`, p.transfer_encoding,
               p.disposition, p.filename, !p.multipart && fmtSize(p.content_size)].filter(Boolean).join(" · "),
               p.errors?.length ? h("div", { class: "bad-text small" }, p.errors.join("; ")) : null))))))));
+  }
+
+  // ---- delete and move ----
+
+  function removeFromView(m) {
+    st.messages = st.messages.filter((x) => x.id !== m.id);
+    st.open = null;
+    layout.classList.remove("reading");
+    reader.replaceChildren(h("p", { class: "muted empty-list" }, "Select a message to read it."));
+    drawList();
+  }
+
+  function deleteMessage(m, account, folder) {
+    const onServer = account && folder && !folder.local;
+    openDialog("Delete message?", (close) => {
+      const run = async (from) => {
+        await api("DELETE", `/mail/messages/${m.id}?from=${from}`);
+        close();
+        removeFromView(m);
+        toast(from === "server" ? "Deleted here. It will be deleted on the server shortly." : "Deleted from MailDaemon. It stays on the server and will not be downloaded again.");
+        await loadSidebar();
+      };
+      const btn = (label, cls, from) => h("button", { type: "button", class: cls, onclick: async (e) => {
+        e.target.disabled = true;
+        try { await run(from); } catch (err) { e.target.disabled = false; toast(err.message, "bad"); }
+      } }, label);
+      return h("div", null,
+        h("p", null, `“${m.subject || "(no subject)"}” from ${m.from_name || m.from_address || "unknown sender"}.`),
+        onServer ? h("div", { class: "choice" },
+          h("div", null, btn("Delete from MailDaemon only", "", "maildaemon"),
+            h("p", { class: "muted small" }, "The message stays on the mail server and will not be downloaded again.")),
+          h("div", null, btn("Delete from MailDaemon and the server", "danger solid", "server"),
+            h("p", { class: "muted small" }, account.in_protocol === "imap"
+              ? `Permanently deletes it from the folder “${folder.role === "inbox" ? "Inbox" : folder.name}” on ${account.in_host}. This cannot be undone.`
+              : `Permanently deletes it from ${account.in_host}. This cannot be undone.`)))
+          : h("div", { class: "choice" },
+            h("div", null, btn("Delete from MailDaemon", "danger solid", "maildaemon"),
+              h("p", { class: "muted small" }, "This copy exists only in MailDaemon. This cannot be undone."))),
+        h("div", { class: "form-actions" }, h("button", { type: "button", onclick: close }, "Cancel")));
+    });
+  }
+
+  function moveControl(m, account, folder) {
+    if (!account || account.in_protocol !== "imap" || !folder || folder.local) return null;
+    const targets = st.mailboxes.filter((x) => x.account_id === m.account_id && !x.local && x.id !== m.mailbox_id);
+    if (!targets.length) return null;
+    const sel = h("select", { class: "small-select", "aria-label": "Move to folder" },
+      h("option", { value: "" }, "Move to…"),
+      targets.map((x) => h("option", { value: x.id }, x.role === "inbox" ? "Inbox" : x.name)));
+    sel.addEventListener("change", async () => {
+      const target = targets.find((x) => x.id === sel.value);
+      if (!target) return;
+      try {
+        await api("POST", `/mail/messages/${m.id}/move`, { mailbox_id: target.id });
+        if (st.mailbox) removeFromView(m);
+        else { st.open = null; layout.classList.remove("reading"); await loadList(true); }
+        toast(`Moved to “${target.role === "inbox" ? "Inbox" : target.name}”, here and on the server.`);
+        await loadSidebar();
+      } catch (err) {
+        sel.value = "";
+        toast(err.message, "bad");
+      }
+    });
+    return sel;
   }
 
   // ---- compose ----
@@ -341,7 +416,7 @@ export async function mailView(main) {
           in_reply_to: draft.in_reply_to || "", references: draft.references || "", attachments,
         });
         close();
-        toast(r.warning || "Message sent. A copy is in “Sent from MailDaemon”.");
+        toast(r.warning || `Message sent. A copy is in “${r.saved_in}”.`);
         await loadSidebar();
         await loadList(true);
       });
@@ -350,17 +425,26 @@ export async function mailView(main) {
 
   // ---- account settings ----
 
+  let flowID = ""; // completed Microsoft sign-in for the open account dialog
   const PORTS = { imap: { tls: 993, starttls: 143, none: 143 }, pop3: { tls: 995, starttls: 110, none: 110 }, smtp: { tls: 465, starttls: 587, none: 25 } };
   const SECURITY = [["tls", "SSL/TLS (recommended)"], ["starttls", "STARTTLS"], ["none", "None (no encryption)"]];
 
   function accountDialog(a) {
     const isNew = !a;
+    flowID = "";
     openDialog(isNew ? "Add mail account" : `Edit ${a.name}`, (close) => {
       const same = isNew || (a.smtp_username === a.in_username);
+      const msOff = !st.providers.microsoft;
       const pwHelp = isNew ? "Some providers, such as Gmail, require an app password instead of your normal password."
         : "Stored encrypted. Leave empty to keep it.";
+      const msBox = h("div", { class: "ms-signin" });
       const form = h("form", null,
         formError(),
+        field({ label: "Sign-in method", name: "auth_method", type: "select", value: a?.auth_method || "password",
+          options: [["password", "Password (any provider)"],
+            ["oauth_microsoft", "Microsoft 365 or Outlook.com (sign in with Microsoft)", msOff && a?.auth_method !== "oauth_microsoft"]],
+          help: msOff ? "Microsoft sign-in is off. A platform administrator can turn it on in System settings under Microsoft sign-in." : null }),
+        msBox,
         h("div", { class: "grid-2" },
           field({ label: "Account name", name: "name", required: true, value: a?.name || "", maxlength: 100,
             help: "Shown in the folder list, for example Work or Personal." }),
@@ -379,8 +463,8 @@ export async function mailView(main) {
         h("div", { class: "grid-2" },
           field({ label: "Username", name: "in_username", required: true, value: a?.in_username || "", autocomplete: "off",
             help: "Usually your full email address." }),
-          field({ label: "Password", name: "in_password", type: "password", required: isNew, autocomplete: "new-password",
-            placeholder: isNew ? "" : "Stored", help: pwHelp })),
+          h("div", { class: "pw-field" }, field({ label: "Password", name: "in_password", type: "password", autocomplete: "new-password",
+            placeholder: isNew ? "" : "Stored", help: pwHelp }))),
 
         h("h3", { class: "subhead" }, "Outgoing mail (SMTP)"),
         h("div", { class: "grid-2" },
@@ -389,12 +473,15 @@ export async function mailView(main) {
         h("div", { class: "grid-2" },
           field({ label: "Port", name: "smtp_port", type: "number", required: true, min: 1, max: 65535, value: a?.smtp_port || 465 }),
           h("div")),
-        field({ label: "Use the same username and password as for incoming mail", name: "smtp_same", type: "checkbox", value: same }),
+        h("div", { class: "pw-field" }, field({ label: "Use the same username and password as for incoming mail", name: "smtp_same", type: "checkbox", value: same })),
         h("div", { class: "grid-2 smtp-cred" },
           field({ label: "SMTP username", name: "smtp_username", value: a?.smtp_username || "", autocomplete: "off",
             help: "Leave empty if the server needs no sign-in." }),
           field({ label: "SMTP password", name: "smtp_password", type: "password", autocomplete: "new-password",
             placeholder: isNew ? "" : "Stored", help: isNew ? null : "Leave empty to keep it." })),
+        field({ label: "Save a copy of sent messages in the server's Sent folder", name: "save_sent_to_server", type: "checkbox",
+          value: a?.save_sent_to_server || false,
+          help: "IMAP only. Uploads each message you send to the folder the server marks as Sent. Gmail and Microsoft 365 usually save sent mail themselves; turn this on only if your sent messages do not appear there." }),
 
         h("h3", { class: "subhead" }, "Sync"),
         h("div", { class: "grid-2" },
@@ -402,7 +489,17 @@ export async function mailView(main) {
             min: 1, max: 1440, value: a?.sync_interval_minutes || 5 }),
           field({ label: "Check automatically", name: "sync_enabled", type: "checkbox", value: a ? a.sync_enabled : true,
             help: "When off, mail is downloaded only when you press Sync." })),
-        h("p", { class: "muted small mb" }, "MailDaemon only reads from the server: messages stay unread there and are never deleted."),
+        h("p", { class: "muted small mb" }, "Downloading never changes anything on the server. Marking as read or unread, moving, and deleting with “and the server” are applied there."),
+        a?.pending_changes ? h("div", { class: "banner" },
+          h("p", null, `${a.pending_changes} change(s) are waiting to be applied on the server.` +
+            (a.pending_changes_error ? ` Last error: ${a.pending_changes_error}` : "")),
+          h("div", { class: "toolbar mt" },
+            h("button", { type: "button", class: "small", onclick: async () => {
+              await api("POST", `/mail/accounts/${a.id}/changes?action=retry`); toast("Retrying now."); close(); await loadSidebar(); poll(5000);
+            } }, "Retry now"),
+            h("button", { type: "button", class: "small danger", onclick: async () => {
+              await api("POST", `/mail/accounts/${a.id}/changes?action=discard`); toast("Pending changes discarded. They stay applied in MailDaemon only."); close(); await loadSidebar();
+            } }, "Discard them"))) : null,
         h("div", { class: "test-results", role: "status" }),
         h("div", { class: "form-actions" },
           !isNew ? h("button", { type: "button", class: "danger", onclick: () => removeAccount(a, close) }, "Remove account") : null,
@@ -413,9 +510,66 @@ export async function mailView(main) {
       const el = form.elements;
       const sameBox = el.smtp_same;
       const creds = form.querySelector(".smtp-cred");
-      const syncSame = () => { creds.hidden = sameBox.checked; };
+      const isMS = () => el.auth_method.value === "oauth_microsoft";
+      const syncSame = () => {
+        creds.hidden = sameBox.checked || isMS();
+        form.querySelectorAll(".pw-field").forEach((x) => { x.hidden = isMS(); });
+        el.save_sent_to_server.disabled = el.in_protocol.value !== "imap";
+        if (el.save_sent_to_server.disabled) el.save_sent_to_server.checked = false;
+      };
       sameBox.addEventListener("change", syncSame);
+      el.in_protocol.addEventListener("change", syncSame);
+
+      const drawMS = (state) => {
+        if (!isMS()) { msBox.replaceChildren(); return; }
+        const signedIn = flowID || (a?.auth_method === "oauth_microsoft");
+        msBox.replaceChildren(h("div", { class: "card ms-card" },
+          state || h("p", null, flowID ? "Signed in with Microsoft. Save to keep this sign-in."
+            : signedIn ? `Signed in with Microsoft as ${a.in_username}. Sign in again only if syncing reports that the sign-in expired.`
+            : "Sign in with your Microsoft account to give MailDaemon access to this mailbox. Your Microsoft password is never seen by MailDaemon."),
+          h("div", { class: "toolbar mt" }, h("button", { type: "button", class: signedIn ? "" : "primary", onclick: startMS },
+            signedIn ? "Sign in again" : "Sign in with Microsoft"))));
+      };
+      async function startMS() {
+        let r;
+        try { r = await api("POST", "/mail/oauth/microsoft/start"); } catch (err) { drawMS(h("p", { class: "result bad" }, err.message)); return; }
+        const code = h("strong", { class: "user-code" }, r.user_code);
+        drawMS(h("div", null,
+          h("p", null, "1. Open ", h("a", { href: r.verification_uri, target: "_blank", rel: "noopener noreferrer" }, r.verification_uri),
+            " on any device."),
+          h("p", null, "2. Enter this code: ", code, " ",
+            h("button", { type: "button", class: "small", onclick: () => navigator.clipboard?.writeText(r.user_code).then(() => toast("Code copied.")) }, "Copy")),
+          h("p", { class: "muted small" }, "3. Sign in and accept. This window updates by itself. The code is valid for " + Math.round(r.expires_in / 60) + " minutes.")));
+        const pollMS = async () => {
+          if (!form.isConnected) return;
+          let p;
+          try { p = await api("POST", "/mail/oauth/microsoft/poll", { flow_id: r.flow_id }); } catch (err) { drawMS(h("p", { class: "result bad" }, err.message)); return; }
+          if (p.status === "pending") { setTimeout(pollMS, Math.max(2, r.interval) * 1000); return; }
+          if (p.status !== "done") { drawMS(h("p", { class: "result bad" }, p.detail)); return; }
+          flowID = r.flow_id;
+          if (p.email) {
+            if (!el.email.value) el.email.value = p.email;
+            el.in_username.value = p.email;
+            if (!el.name.value) el.name.value = p.email.split("@")[1] || "Microsoft";
+          }
+          drawMS(h("p", { class: "result ok" }, `Signed in as ${p.email || "your Microsoft account"}. Save to finish.`));
+        };
+        setTimeout(pollMS, Math.max(2, r.interval) * 1000);
+      }
+      el.auth_method.addEventListener("change", () => {
+        if (isMS()) {
+          el.in_host.value = "outlook.office365.com";
+          el.in_security.value = "tls";
+          el.in_port.value = el.in_protocol.value === "pop3" ? 995 : 993;
+          el.smtp_host.value = "smtp.office365.com";
+          el.smtp_security.value = "starttls";
+          el.smtp_port.value = 587;
+        }
+        syncSame();
+        drawMS();
+      });
       syncSame();
+      drawMS();
       const setPort = (proto, secName, portName) => { el[portName].value = PORTS[proto][el[secName].value]; };
       el.in_protocol.addEventListener("change", () => setPort(el.in_protocol.value, "in_security", "in_port"));
       el.in_security.addEventListener("change", () => setPort(el.in_protocol.value, "in_security", "in_port"));
@@ -453,6 +607,7 @@ export async function mailView(main) {
       smtp_username: same ? el.in_username.value : el.smtp_username.value,
       smtp_password: same ? (el.in_password.value || null) : (el.smtp_password.value || null),
       sync_interval_minutes: Number(el.sync_interval_minutes.value), sync_enabled: el.sync_enabled.checked,
+      auth_method: el.auth_method.value, oauth_flow_id: flowID || "", save_sent_to_server: el.save_sent_to_server.checked,
       account_id: a ? a.id : undefined,
     };
   }
@@ -488,6 +643,7 @@ export async function mailView(main) {
     });
   }
 
+  st.providers = await api("GET", "/mail/providers").catch(() => ({ microsoft: false }));
   await loadSidebar();
   await loadList();
   poll();

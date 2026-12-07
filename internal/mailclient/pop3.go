@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -65,6 +66,48 @@ func (c *POP3) Login(user, pass string) error {
 		return fmt.Errorf("sign-in failed: %w", err)
 	}
 	return nil
+}
+
+// Authenticate signs in with XOAUTH2 when ep has a token, else with USER/PASS.
+func (c *POP3) Authenticate(ep Endpoint) error {
+	if ep.OAuthToken == "" {
+		return c.Login(ep.Username, ep.Password)
+	}
+	if err := noCRLF("username", ep.Username); err != nil {
+		return err
+	}
+	line, err := c.raw("AUTH XOAUTH2")
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+OK") {
+		return fmt.Errorf("sign-in failed: server does not accept XOAUTH2 (%s)", line)
+	}
+	line, err = c.raw(base64.StdEncoding.EncodeToString(xoauth2(ep.Username, ep.OAuthToken)))
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(line, "+OK") {
+		return nil
+	}
+	if strings.HasPrefix(line, "+") { // error details; finish the exchange
+		line, _ = c.raw("")
+	}
+	return fmt.Errorf("sign-in failed: server said: %s", line)
+}
+
+func (c *POP3) raw(line string) (string, error) {
+	if _, err := c.conn.Write([]byte(line + "\r\n")); err != nil {
+		return "", err
+	}
+	resp, err := c.r.ReadString('\n')
+	return strings.TrimRight(resp, "\r\n"), err
+}
+
+// Dele marks a message for deletion; it is removed when the session ends with QUIT.
+func (c *POP3) Dele(n int) error {
+	_, err := c.cmd("DELE " + strconv.Itoa(n))
+	return err
 }
 
 // PopMessage is one entry of UIDL.

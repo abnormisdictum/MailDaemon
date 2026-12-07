@@ -26,6 +26,8 @@ type Server struct {
 	web      http.Handler
 	limiter  *auth.Limiter
 	sync     *mailsync.Worker
+	flowOnce sync.Once
+	flows    *flowStore
 
 	setupMu    sync.Mutex
 	setupToken string // empty once setup is complete
@@ -128,6 +130,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/mail/messages/{id}/raw", s.authed(anyUser, s.rawMessage))
 	mux.HandleFunc("GET /api/v1/mail/parts/{id}/content", s.authed(anyUser, s.partContent))
 	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.sendMessage))
+	mux.HandleFunc("DELETE /api/v1/mail/messages/{id}", s.authed(anyUser, s.deleteMessage))
+	mux.HandleFunc("POST /api/v1/mail/messages/{id}/move", s.authed(anyUser, s.moveMessage))
+	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/changes", s.authed(anyUser, s.accountChanges))
+	mux.HandleFunc("GET /api/v1/mail/providers", s.authed(anyUser, s.providers))
+	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/start", s.authed(anyUser, s.startMicrosoft))
+	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/poll", s.authed(anyUser, s.pollMicrosoft))
 
 	// Organization (tenant) admins.
 	mux.HandleFunc("GET /api/v1/admin/users", s.authed(tenantAdmin, s.listUsers))

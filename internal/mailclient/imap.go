@@ -23,7 +23,14 @@ type IMAP struct {
 	tag      int
 	caps     map[string]bool
 	maxBytes int64
+	tagged   *imapResp // the tagged completion of the last command
 }
+
+// HasCap reports whether the server announced a capability.
+func (c *IMAP) HasCap(name string) bool { return c.caps[strings.ToUpper(name)] }
+
+// ErrUnsupported is returned when the server lacks a needed extension.
+var ErrUnsupported = errors.New("the server does not support this operation")
 
 // imapResp is one server response.
 type imapResp struct {
@@ -103,6 +110,32 @@ func (c *IMAP) capability() error {
 	return nil
 }
 
+// Authenticate signs in with XOAUTH2 when ep has a token, else with the password.
+func (c *IMAP) Authenticate(ep Endpoint) error {
+	if ep.OAuthToken == "" {
+		return c.Login(ep.Username, ep.Password)
+	}
+	if err := noCRLF("username", ep.Username); err != nil {
+		return err
+	}
+	ir := base64.StdEncoding.EncodeToString(xoauth2(ep.Username, ep.OAuthToken))
+	_, err := c.run([]any{"AUTHENTICATE XOAUTH2"}, saslOnce(ir))
+	return authErr(err)
+}
+
+// saslOnce answers the first continuation with the initial response and any
+// further one (an error report) with an empty line, as SASL requires.
+func saslOnce(initial string) func() []byte {
+	sent := false
+	return func() []byte {
+		if sent {
+			return []byte("\r\n")
+		}
+		sent = true
+		return []byte(initial + "\r\n")
+	}
+}
+
 // Login authenticates with AUTHENTICATE PLAIN when offered, else LOGIN.
 func (c *IMAP) Login(user, pass string) error {
 	if err := noCRLF("username", user); err != nil {
@@ -113,7 +146,7 @@ func (c *IMAP) Login(user, pass string) error {
 	}
 	if c.caps["AUTH=PLAIN"] {
 		ir := base64.StdEncoding.EncodeToString([]byte("\x00" + user + "\x00" + pass))
-		_, err := c.run([]any{"AUTHENTICATE PLAIN"}, func() []byte { return []byte(ir + "\r\n") })
+		_, err := c.run([]any{"AUTHENTICATE PLAIN"}, saslOnce(ir))
 		return authErr(err)
 	}
 	if c.caps["LOGINDISABLED"] {
@@ -159,16 +192,26 @@ func (c *IMAP) List() ([]ImapMailbox, error) {
 	return out, nil
 }
 
-// MailboxStatus is the result of EXAMINE.
+// MailboxStatus is the result of EXAMINE or SELECT.
 type MailboxStatus struct {
-	UIDValidity int64
-	UIDNext     int64
-	Exists      int64
+	UIDValidity   int64
+	UIDNext       int64
+	Exists        int64
+	HighestModSeq int64 // 0 when the server does not support CONDSTORE
 }
 
 // Examine opens a mailbox read-only.
-func (c *IMAP) Examine(name string) (*MailboxStatus, error) {
-	resps, err := c.run([]any{"EXAMINE ", astring(name)}, nil)
+func (c *IMAP) Examine(name string) (*MailboxStatus, error) { return c.open("EXAMINE ", name) }
+
+// Select opens a mailbox read-write, for changing it.
+func (c *IMAP) Select(name string) (*MailboxStatus, error) { return c.open("SELECT ", name) }
+
+func (c *IMAP) open(cmd, name string) (*MailboxStatus, error) {
+	parts := []any{cmd, astring(name)}
+	if c.caps["CONDSTORE"] {
+		parts = append(parts, " (CONDSTORE)")
+	}
+	resps, err := c.run(parts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +229,8 @@ func (c *IMAP) Examine(name string) (*MailboxStatus, error) {
 					st.UIDValidity = n
 				case "UIDNEXT":
 					st.UIDNext = n
+				case "HIGHESTMODSEQ":
+					st.HighestModSeq = n
 				}
 			}
 		}
@@ -297,6 +342,110 @@ func (c *IMAP) FetchRaw(uid int64) ([]byte, error) {
 	return nil, fmt.Errorf("server returned no body for UID %d (it may have been deleted)", uid)
 }
 
+// FetchFlags returns the flags of every message in the open mailbox.
+func (c *IMAP) FetchFlags() (map[int64][]string, error) {
+	resps, err := c.cmd("UID FETCH 1:* (UID FLAGS)")
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64][]string{}
+	for _, r := range resps {
+		if r.kind != "FETCH" || len(r.fields) == 0 {
+			continue
+		}
+		kv, _ := r.fields[0].([]any)
+		var uid int64
+		flags := []string{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			switch strings.ToUpper(asString(kv[i])) {
+			case "UID":
+				uid, _ = strconv.ParseInt(asString(kv[i+1]), 10, 64)
+			case "FLAGS":
+				if l, ok := kv[i+1].([]any); ok {
+					for _, f := range l {
+						flags = append(flags, asString(f))
+					}
+				}
+			}
+		}
+		if uid > 0 {
+			out[uid] = flags
+		}
+	}
+	return out, nil
+}
+
+// StoreFlag adds or removes a flag on a message in the selected mailbox.
+func (c *IMAP) StoreFlag(uid int64, add bool, flag string) error {
+	op := "-FLAGS.SILENT"
+	if add {
+		op = "+FLAGS.SILENT"
+	}
+	_, err := c.cmd(fmt.Sprintf("UID STORE %d %s (%s)", uid, op, flag))
+	return err
+}
+
+// Expunge permanently removes one message (marked \Deleted) from the
+// selected mailbox. It needs UIDPLUS, so other clients' deleted messages are
+// never removed by accident.
+func (c *IMAP) Expunge(uid int64) error {
+	if !c.caps["UIDPLUS"] {
+		return ErrUnsupported
+	}
+	_, err := c.cmd(fmt.Sprintf("UID EXPUNGE %d", uid))
+	return err
+}
+
+// Move moves a message from the selected mailbox to target and returns its
+// new UID there when the server reports it (0 otherwise).
+func (c *IMAP) Move(uid int64, target string) (int64, error) {
+	switch {
+	case c.caps["MOVE"]:
+		resps, err := c.run([]any{fmt.Sprintf("UID MOVE %d ", uid), astring(target)}, nil)
+		if err != nil {
+			return 0, err
+		}
+		for _, r := range append(resps, c.tagged) {
+			if n := codeUID(r, "COPYUID"); n > 0 {
+				return n, nil
+			}
+		}
+		return 0, nil
+	case c.caps["UIDPLUS"]:
+		if _, err := c.run([]any{fmt.Sprintf("UID COPY %d ", uid), astring(target)}, nil); err != nil {
+			return 0, err
+		}
+		newUID := codeUID(c.tagged, "COPYUID")
+		if err := c.StoreFlag(uid, true, `\Deleted`); err != nil {
+			return newUID, err
+		}
+		return newUID, c.Expunge(uid)
+	}
+	return 0, fmt.Errorf("%w: moving needs the MOVE or UIDPLUS extension", ErrUnsupported)
+}
+
+// Append uploads a message to a mailbox and returns its UID when the server
+// reports it (0 otherwise).
+func (c *IMAP) Append(mailbox string, flags string, raw []byte) (int64, error) {
+	if _, err := c.run([]any{"APPEND ", astring(mailbox), " (" + flags + ") ", literal(raw)}, nil); err != nil {
+		return 0, err
+	}
+	return codeUID(c.tagged, "APPENDUID"), nil
+}
+
+// codeUID extracts the last UID from a COPYUID or APPENDUID response code.
+func codeUID(r *imapResp, name string) int64 {
+	if r == nil {
+		return 0
+	}
+	f := strings.Fields(r.code)
+	if len(f) < 3 || !strings.EqualFold(f[0], name) {
+		return 0
+	}
+	n, _ := strconv.ParseInt(f[len(f)-1], 10, 64)
+	return n
+}
+
 // uidSet formats UIDs as a compact sequence set, e.g. "1:3,7".
 func uidSet(uids []int64) string {
 	var sb strings.Builder
@@ -389,8 +538,8 @@ func (c *IMAP) run(parts []any, onContinue func() []byte) ([]*imapResp, error) {
 			if _, err := c.conn.Write(onContinue()); err != nil {
 				return nil, err
 			}
-			onContinue = nil
 		case r.tag == tag:
+			c.tagged = r
 			if r.kind != "OK" {
 				return untagged, fmt.Errorf("server said %s: %s", r.kind, r.text)
 			}

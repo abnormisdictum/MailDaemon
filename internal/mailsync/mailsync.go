@@ -18,6 +18,7 @@ import (
 
 	"github.com/abnormisdictum/maildaemon/internal/mailclient"
 	"github.com/abnormisdictum/maildaemon/internal/mailparse"
+	"github.com/abnormisdictum/maildaemon/internal/oauth"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
@@ -36,6 +37,10 @@ type Worker struct {
 	kick     chan struct{}
 	running  sync.Map // account id -> struct{}
 	sem      chan struct{}
+	tokens   sync.Map // account id -> *sync.Mutex, serializes token refreshes
+
+	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
+	MicrosoftAuthority string
 
 	allowLoopback bool // tests only
 }
@@ -133,17 +138,103 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 
 type stats struct{ stored, skipped int }
 
+// Microsoft returns the Microsoft app registration from the platform settings.
+func (w *Worker) Microsoft(ctx context.Context) (oauth.Microsoft, error) {
+	m := oauth.Microsoft{Authority: w.MicrosoftAuthority}
+	err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		if m.ClientID, err = w.settings.Str(tx, settings.Platform, "", "microsoft.client_id"); err != nil {
+			return err
+		}
+		m.Tenant, err = w.settings.Str(tx, settings.Platform, "", "microsoft.tenant")
+		return err
+	})
+	return m, err
+}
+
+// Endpoints returns the incoming and outgoing endpoints of an account with
+// decrypted passwords, or with a fresh Microsoft access token.
+func (w *Worker) Endpoints(ctx context.Context, a *store.MailAccount) (in, out mailclient.Endpoint, err error) {
+	in = mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername}
+	out = mailclient.Endpoint{Host: a.SMTPHost, Port: a.SMTPPort, Security: a.SMTPSecurity, Username: a.SMTPUsername}
+	if a.AuthMethod == "oauth_microsoft" {
+		token, err := w.accessToken(ctx, a.ID)
+		if err != nil {
+			return in, out, err
+		}
+		in.OAuthToken, out.OAuthToken, out.Username = token, token, a.InUsername
+		return in, out, nil
+	}
+	if in.Password, err = w.settings.Sealer.Open(a.InPassword, PasswordContext(a.ID, "in")); err != nil {
+		return in, out, errors.New("the stored incoming password cannot be decrypted; edit the account and enter it again")
+	}
+	if a.SMTPPassword != "" {
+		if out.Password, err = w.settings.Sealer.Open(a.SMTPPassword, PasswordContext(a.ID, "smtp")); err != nil {
+			return in, out, errors.New("the stored SMTP password cannot be decrypted; edit the account and enter it again")
+		}
+	}
+	return in, out, nil
+}
+
+// accessToken returns a valid Microsoft access token, refreshing it when it
+// expires within two minutes. Refreshed tokens are stored encrypted.
+func (w *Worker) accessToken(ctx context.Context, accountID string) (string, error) {
+	mu, _ := w.tokens.LoadOrStore(accountID, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+
+	var a *store.MailAccount
+	if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		a, err = tx.MailAccountByID(accountID)
+		return err
+	}); err != nil {
+		return "", err
+	}
+	sealer := w.settings.Sealer
+	if a.OAuthExpiresAt != nil && time.Until(*a.OAuthExpiresAt) > 2*time.Minute && a.OAuthAccessToken != "" {
+		if tok, err := sealer.Open(a.OAuthAccessToken, PasswordContext(a.ID, "oauth_access")); err == nil {
+			return tok, nil
+		}
+	}
+	refresh, err := sealer.Open(a.OAuthRefreshToken, PasswordContext(a.ID, "oauth_refresh"))
+	if err != nil {
+		return "", errors.New("the stored Microsoft sign-in cannot be decrypted; edit the account and sign in again")
+	}
+	m, err := w.Microsoft(ctx)
+	if err != nil {
+		return "", err
+	}
+	tok, err := m.Refresh(ctx, refresh)
+	if err != nil {
+		return "", err
+	}
+	return tok.AccessToken, w.SaveTokens(ctx, a.ID, tok)
+}
+
+// SaveTokens stores a Microsoft token pair encrypted.
+func (w *Worker) SaveTokens(ctx context.Context, accountID string, tok *oauth.Token) error {
+	refresh, err := w.settings.Sealer.Seal(tok.RefreshToken, PasswordContext(accountID, "oauth_refresh"))
+	if err != nil {
+		return err
+	}
+	access, err := w.settings.Sealer.Seal(tok.AccessToken, PasswordContext(accountID, "oauth_access"))
+	if err != nil {
+		return err
+	}
+	return w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+		return tx.SetOAuthTokens(accountID, refresh, access, tok.Expires)
+	})
+}
+
 func (w *Worker) sync(ctx context.Context, a store.MailAccount) (stats, error) {
 	var st stats
 	dialer, maxBytes, err := w.Policy(ctx)
 	if err != nil {
 		return st, err
 	}
-	pass, err := w.settings.Sealer.Open(a.InPassword, PasswordContext(a.ID, "in"))
+	ep, _, err := w.Endpoints(ctx, &a)
 	if err != nil {
-		return st, errors.New("stored password cannot be decrypted; enter it again")
+		return st, err
 	}
-	ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername, Password: pass}
 	if a.InProtocol == "pop3" {
 		return w.syncPOP3(ctx, a, dialer, ep, maxBytes)
 	}
@@ -193,8 +284,11 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 		return st, fmt.Errorf("IMAP: %w", err)
 	}
 	defer c.Close()
-	if err := c.Login(ep.Username, ep.Password); err != nil {
+	if err := c.Authenticate(ep); err != nil {
 		return st, fmt.Errorf("IMAP: %w", err)
+	}
+	if err := w.applyIMAPOps(ctx, a, c); err != nil {
+		return st, fmt.Errorf("IMAP: applying your changes: %w", err)
 	}
 	boxes, err := c.List()
 	if err != nil {
@@ -244,14 +338,13 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 		return err
 	}
 	lastUID := mb.LastUID
-	adopt := false
 	if mb.UIDValidity != 0 && status.UIDValidity != mb.UIDValidity {
 		// UIDs were reset on the server: forget them, keep the messages, and
 		// match re-downloaded copies by content instead of storing duplicates.
 		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error { return tx.ClearUIDs(mb.ID) }); err != nil {
 			return err
 		}
-		lastUID, adopt = 0, true
+		lastUID = 0
 	}
 	save := func(uid int64) error {
 		lastUID = max(lastUID, uid)
@@ -259,7 +352,13 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 			return tx.SetMailboxState(mb.ID, status.UIDValidity, lastUID)
 		})
 	}
-	if status.Exists == 0 || (status.UIDNext > 0 && status.UIDNext <= lastUID+1) {
+	if status.Exists == 0 {
+		return save(lastUID)
+	}
+	if err := w.refreshSeen(ctx, c, mb, status); err != nil {
+		return err
+	}
+	if status.UIDNext > 0 && status.UIDNext <= lastUID+1 {
 		return save(lastUID)
 	}
 	uids, err := c.UIDsFrom(lastUID + 1)
@@ -295,12 +394,15 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 			parsed := mailparse.Parse(raw)
 			uidCopy := uid
 			err = w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
-				if adopt {
-					if ok, err := tx.AdoptBySHA(mb.ID, sha(raw), uid); err != nil || ok {
-						return err
-					}
-				}
 				if ok, err := tx.HasUID(mb.ID, uid); err != nil || ok {
+					return err
+				}
+				// A copy MailDaemon already holds (moved, uploaded, or from before a UIDVALIDITY reset).
+				if ok, err := tx.AdoptBySHA(mb.ID, sha(raw), uid); err != nil || ok {
+					return err
+				}
+				// Deleted in MailDaemon: do not download it again.
+				if ok, err := tx.Tombstoned(a.ID, sha(raw)); err != nil || ok {
 					return err
 				}
 				_, err := tx.StoreMessage(store.NewMessage{TenantID: a.TenantID, UserID: a.UserID, AccountID: a.ID,
@@ -345,7 +447,7 @@ func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient
 		return st, fmt.Errorf("POP3: %w", err)
 	}
 	defer c.Close()
-	if err := c.Login(ep.Username, ep.Password); err != nil {
+	if err := c.Authenticate(ep); err != nil {
 		return st, fmt.Errorf("POP3: %w", err)
 	}
 	mb := store.Mailbox{AccountID: a.ID, RemoteName: "INBOX", Name: "Inbox", Role: "inbox", Attributes: []string{}}
@@ -362,6 +464,9 @@ func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient
 	list, err := c.UIDL()
 	if err != nil {
 		return st, fmt.Errorf("POP3: %w", err)
+	}
+	if err := w.applyPOP3Ops(ctx, a, c, list); err != nil {
+		return st, fmt.Errorf("POP3: applying your changes: %w", err)
 	}
 	for _, m := range list {
 		if ctx.Err() != nil {

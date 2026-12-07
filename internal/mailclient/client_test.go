@@ -3,6 +3,7 @@ package mailclient
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/mail"
@@ -262,5 +263,80 @@ func TestDialerPolicy(t *testing.T) {
 	}
 	if d.checkIP(net.ParseIP("142.250.74.109")) != nil {
 		t.Error("public address must be allowed")
+	}
+}
+
+func TestXOAUTH2(t *testing.T) {
+	want := base64.StdEncoding.EncodeToString([]byte("user=a@contoso.com\x01auth=Bearer good\x01\x01"))
+	imapPort := func(accept bool) int {
+		return serve(t, func(r *bufio.Reader, w net.Conn) {
+			fmt.Fprint(w, "* OK ready\r\n")
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				tag, cmd, _ := strings.Cut(strings.TrimRight(line, "\r\n"), " ")
+				switch cmd {
+				case "CAPABILITY":
+					fmt.Fprintf(w, "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n%s OK\r\n", tag)
+				case "AUTHENTICATE XOAUTH2":
+					fmt.Fprint(w, "+ \r\n")
+					resp, _ := r.ReadString('\n')
+					if accept && strings.TrimSpace(resp) == want {
+						fmt.Fprintf(w, "%s OK authenticated\r\n", tag)
+						continue
+					}
+					fmt.Fprint(w, "+ eyJzdGF0dXMiOiI0MDEifQ==\r\n") // error report, client must answer with an empty line
+					if empty, _ := r.ReadString('\n'); empty != "\r\n" {
+						t.Errorf("client did not finish the failed exchange: %q", empty)
+					}
+					fmt.Fprintf(w, "%s NO AUTHENTICATE failed\r\n", tag)
+				case "LOGOUT":
+					fmt.Fprintf(w, "%s OK\r\n", tag)
+					return
+				}
+			}
+		})
+	}
+	for _, accept := range []bool{true, false} {
+		c, err := DialIMAP(context.Background(), testDialer, Endpoint{Host: "127.0.0.1", Port: imapPort(accept), Security: SecurityNone}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.Authenticate(Endpoint{Username: "a@contoso.com", OAuthToken: "good"})
+		if accept && err != nil || !accept && err == nil {
+			t.Fatalf("IMAP accept=%v: %v", accept, err)
+		}
+		c.Close()
+	}
+
+	popPort := serve(t, func(r *bufio.Reader, w net.Conn) {
+		fmt.Fprint(w, "+OK ready\r\n")
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch strings.TrimRight(line, "\r\n") {
+			case "AUTH XOAUTH2":
+				fmt.Fprint(w, "+ \r\n")
+			case want:
+				fmt.Fprint(w, "+OK signed in\r\n")
+			case "QUIT":
+				fmt.Fprint(w, "+OK\r\n")
+				return
+			default:
+				fmt.Fprint(w, "-ERR\r\n")
+			}
+		}
+	})
+	p, err := DialPOP3(context.Background(), testDialer, Endpoint{Host: "127.0.0.1", Port: popPort, Security: SecurityNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Authenticate(Endpoint{Username: "a@contoso.com", OAuthToken: "good"}); err != nil {
+		t.Fatal(err)
 	}
 }
