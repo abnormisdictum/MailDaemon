@@ -361,8 +361,10 @@ func (s *Server) executeProposal(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) discardProposal(w http.ResponseWriter, r *http.Request) error {
-	userID := current(r).User.ID
-	s.proposals.update(r.PathValue("id"), func(p *proposal) bool { return p.userID != userID }) // keep others' proposals
+	// Discarding is idempotent and says nothing about whether the id
+	// exists; another user's proposal is kept.
+	u := current(r).User
+	s.proposals.update(r.PathValue("id"), func(p *proposal) bool { return p.userID != u.ID || p.tenantID != u.TenantID })
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

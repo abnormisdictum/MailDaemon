@@ -273,6 +273,12 @@ func (s *Server) passkeyLoginOptions(w http.ResponseWriter, r *http.Request) err
 	if err := decode(w, r, &req); err != nil {
 		return err
 	}
+	key := "passkey-options:" + limitIP(r)
+	if !s.openLimiter.Allow(key) {
+		return &problem{Status: http.StatusTooManyRequests, Title: "Too many attempts",
+			Detail: "Too many passkey sign-ins were started. Wait 15 minutes and try again."}
+	}
+	s.openLimiter.Fail(key) // every challenge counts
 	rp, err := s.relyingParty(r)
 	if err != nil {
 		return err
@@ -324,7 +330,7 @@ func (s *Server) passkeyLogin(w http.ResponseWriter, r *http.Request) error {
 	if req.Credential == nil {
 		return badRequest("credential", "No passkey was sent.")
 	}
-	ipKey := "ip:" + clientIP(r)
+	ipKey := "ip:" + limitIP(r)
 	if !s.limiter.Allow(ipKey) {
 		return &problem{Status: http.StatusTooManyRequests, Title: "Too many attempts",
 			Detail: "Too many failed sign-ins. Wait 15 minutes and try again."}

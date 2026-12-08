@@ -28,10 +28,13 @@ type Server struct {
 	web       http.Handler
 	limiter   *auth.Limiter
 	aiLimiter *auth.Limiter
-	sync      *mailsync.Worker
-	embed     *embedder.Embedder
-	flowOnce  sync.Once
-	flows     *flowStore
+	// openLimiter counts every anonymous request that makes the server
+	// keep state (a passkey challenge), so nobody can fill that memory.
+	openLimiter *auth.Limiter
+	sync        *mailsync.Worker
+	embed       *embedder.Embedder
+	flowOnce    sync.Once
+	flows       *flowStore
 
 	proxyKey           []byte // signs proxied URLs in HTML mail
 	proxyOnce          sync.Once
@@ -59,7 +62,8 @@ func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mails
 	}
 	return &Server{
 		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
-		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
+		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
+		openLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
 	}
 }
 

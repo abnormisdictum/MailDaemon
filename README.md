@@ -83,8 +83,18 @@ Security measures:
   `SameSite=Strict` cookies.
 - Cross-site requests: rejected by Origin and Sec-Fetch checks, and the API
   accepts JSON only.
-- Sign-in: rate-limited per IP address and per email, with optional
-  two-factor authentication (see below).
+- Sign-in: rate-limited per IP address (per /64 network for IPv6) and per
+  email, with optional two-factor authentication (see below). Anonymous
+  requests that make the server keep state (passkey challenges) are
+  rate-limited too. Behind a reverse proxy every client has the proxy's
+  address, so the per-address limit is shared by all users.
+- Authorization: only setup, sign-in and sign-out are public. Every other
+  route needs a session and, for administration, the right role; mail routes
+  run under the user's own row-level security scope. A test reads the route
+  table from the source and checks every route without a session, with the
+  wrong role, and with another user's ids.
+- Exposure: the public bootstrap tells only whether setup is needed and the
+  instance name; the version is shown to platform administrators only.
 - Errors: returned as RFC 9457 problem details.
 - Tenant isolation: every query runs under PostgreSQL row-level security, so
   one organization's administrator cannot see another organization's data.

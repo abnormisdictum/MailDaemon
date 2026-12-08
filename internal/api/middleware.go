@@ -103,6 +103,20 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// limitIP is the address that rate limits count against: the peer address,
+// or for IPv6 its /64 network, since one host usually holds a whole /64 and
+// could otherwise use a new address for every attempt.
+func limitIP(r *http.Request) string {
+	ip := net.ParseIP(clientIP(r))
+	if ip == nil {
+		return clientIP(r)
+	}
+	if v4 := ip.To4(); v4 != nil { // also IPv4 written as IPv6 (::ffff:a.b.c.d)
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 // principal is the signed-in user of a request.
 type principal struct {
 	// User is the effective user. For a platform administrator working in an

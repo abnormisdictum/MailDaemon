@@ -1016,6 +1016,12 @@ type oauthFlow struct {
 	token    *oauth.Token
 }
 
+// Microsoft sign-ins in progress, per user and in all.
+const (
+	maxFlowsPerUser = 5
+	maxFlows        = 1000
+)
+
 type flowStore struct {
 	mu    sync.Mutex
 	flows map[string]*oauthFlow
@@ -1024,6 +1030,24 @@ type flowStore struct {
 func (s *Server) flowsMap() *flowStore {
 	s.flowOnce.Do(func() { s.flows = &flowStore{flows: map[string]*oauthFlow{}} })
 	return s.flows
+}
+
+// flowsFull reports whether a user, or everyone together, has as many
+// Microsoft sign-ins in progress as allowed.
+func (s *Server) flowsFull(userID string) bool {
+	fs := s.flowsMap()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	now, mine, live := time.Now(), 0, 0
+	for _, f := range fs.flows {
+		if now.Before(f.expires) {
+			live++
+			if f.userID == userID {
+				mine++
+			}
+		}
+	}
+	return mine >= maxFlowsPerUser || live >= maxFlows
 }
 
 func (s *Server) providers(w http.ResponseWriter, r *http.Request) error {
@@ -1039,6 +1063,10 @@ func (s *Server) startMicrosoft(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
 	if _, err := mailScope(p); err != nil {
 		return err
+	}
+	if s.flowsFull(p.User.ID) {
+		return &problem{Status: http.StatusTooManyRequests, Title: "Too many sign-ins",
+			Detail: "Too many Microsoft sign-ins are in progress. Finish one, or wait until the codes expire (15 minutes)."}
 	}
 	m, err := s.sync.Microsoft(r.Context())
 	if err != nil {

@@ -25,7 +25,6 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) error {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"setup_required": s.setupRequired(),
 		"instance_name":  name,
-		"version":        s.version,
 	})
 	return nil
 }
@@ -114,7 +113,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 	if s.setupToken == "" {
 		return conflict("", "Setup is already complete. Sign in instead.")
 	}
-	ipKey := "setup:" + clientIP(r)
+	ipKey := "setup:" + limitIP(r)
 	if !s.limiter.Allow(ipKey) {
 		return &problem{Status: http.StatusTooManyRequests, Title: "Too many attempts",
 			Detail: "Too many wrong setup tokens. Wait 15 minutes and try again."}
@@ -182,7 +181,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	ipKey, emailKey := "ip:"+clientIP(r), "email:"+email
+	ipKey, emailKey := "ip:"+limitIP(r), "email:"+email
 	if !s.limiter.Allow(ipKey, emailKey) {
 		return &problem{Status: http.StatusTooManyRequests, Title: "Too many attempts",
 			Detail: "Too many failed sign-ins. Wait 15 minutes and try again."}
@@ -269,7 +268,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) error {
 		}); err != nil {
 			return err
 		}
-		out["memberships"], out["context"] = list, p.Session.Context
+		// Only platform administrators see the version: it tells others
+		// nothing they need and an attacker which flaws to try.
+		out["memberships"], out["context"], out["version"] = list, p.Session.Context, s.version
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
