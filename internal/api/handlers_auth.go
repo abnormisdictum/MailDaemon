@@ -79,6 +79,13 @@ func (s *Server) startSessionSSO(w http.ResponseWriter, r *http.Request, tx *sto
 	if err != nil {
 		return err
 	}
+	if isApp(r) {
+		days, err := s.settings.Int(tx, settings.Platform, "", "auth.app_session_days")
+		if err != nil {
+			return err
+		}
+		hours = days * 24
+	}
 	token, hash, err := auth.NewToken()
 	if err != nil {
 		return err
@@ -98,6 +105,14 @@ func (s *Server) startSessionSSO(w http.ResponseWriter, r *http.Request, tx *sto
 	})
 	return nil
 }
+
+// appHeader marks requests from the MailDaemon phone app, whose sign-ins
+// last longer (System settings: App session lifetime). Anyone can send it,
+// but it only changes how long their own session lasts, within the limit
+// the platform administrator sets.
+const appHeader = "X-MailDaemon-App"
+
+func isApp(r *http.Request) bool { return r.Header.Get(appHeader) != "" }
 
 func clearCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,

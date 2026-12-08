@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +44,18 @@ type oidcFlow struct {
 	tenantID, issuer, clientID, redirect string
 	nonce, verifier                      string
 	binding                              [32]byte // SHA-256 of the browser's cookie
+	// appChallenge, for a sign-in from the phone app: the S256 hash of a
+	// secret only the app knows, which it must show to collect the session.
+	appChallenge string
 }
+
+// ssoHandoff is a finished single sign-on waiting for the phone app.
+type ssoHandoff struct {
+	userID, challenge string
+}
+
+// appRedirect is where the browser goes back to the phone app.
+const appRedirect = "maildaemon://sso"
 
 // oidcSettings are an organization's single sign-on settings.
 type oidcSettings struct {
@@ -190,7 +202,8 @@ func (s *Server) checkDomainsFree(r *http.Request, tenantID string, raw json.Raw
 // ---- sign-in ----
 
 type oidcStartRequest struct {
-	Email string `json:"email"`
+	Email        string `json:"email"`
+	AppChallenge string `json:"app_challenge"` // from the phone app: base64url SHA-256 of its secret
 }
 
 var errSSOUnavailable = badRequest("email", "Single sign-on is not available for this address. Sign in with your password, or ask your administrator.")
@@ -209,6 +222,11 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) error {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	if len(email) > 254 || !strings.Contains(email, "@") {
 		return badRequest("email", "Enter your email address.")
+	}
+	if c := req.AppChallenge; c != "" {
+		if b, err := base64.RawURLEncoding.DecodeString(c); err != nil || len(b) != sha256.Size {
+			return badRequest("app_challenge", "Invalid app challenge.")
+		}
 	}
 
 	var cfg oidcSettings
@@ -272,15 +290,19 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) error {
 	}
 	browser := oidc.Random(32)
 	flow := oidcFlow{tenantID: tenantID, issuer: cfg.issuer, clientID: cfg.clientID, redirect: base + callbackPath,
-		nonce: oidc.Random(24), verifier: oidc.Random(48), binding: sha256.Sum256([]byte(browser))}
+		nonce: oidc.Random(24), verifier: oidc.Random(48), binding: sha256.Sum256([]byte(browser)), appChallenge: req.AppChallenge}
 	state, err := s.oidcFlows.put(flow, oidcFlowTTL)
 	if err != nil {
 		return err
 	}
-	// Lax, unlike the session cookie: the provider sends the browser back
-	// with a cross-site navigation.
-	http.SetCookie(w, &http.Cookie{Name: oidcCookie, Value: browser, Path: oidcPath, MaxAge: int(oidcFlowTTL.Seconds()),
-		HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteLaxMode})
+	// The phone app signs in through a browser tab, which does not share the
+	// app's cookies: there the app's secret binds the sign-in instead.
+	if req.AppChallenge == "" {
+		// Lax, unlike the session cookie: the provider sends the browser back
+		// with a cross-site navigation.
+		http.SetCookie(w, &http.Cookie{Name: oidcCookie, Value: browser, Path: oidcPath, MaxAge: int(oidcFlowTTL.Seconds()),
+			HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteLaxMode})
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"redirect_url": pr.AuthCodeURL(cfg.clientID, flow.redirect, state, flow.nonce, flow.verifier, email)})
 	return nil
@@ -307,7 +329,11 @@ func ssoFail(code, format string, a ...any) error {
 // moves on to MailDaemon: a navigation from MailDaemon's own page, so the
 // browser then sends the (SameSite=Strict) session cookie.
 func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) error {
-	tenantID, err := s.completeSSO(w, r)
+	flow, handoff, err := s.completeSSO(w, r)
+	tenantID := ""
+	if flow != nil {
+		tenantID = flow.tenantID
+	}
 	http.SetCookie(w, &http.Cookie{Name: oidcCookie, Value: "", Path: oidcPath, MaxAge: -1,
 		HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteLaxMode})
 	target := "/"
@@ -324,6 +350,18 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 			})
 		}
 		target = "/login?sso_error=" + url.QueryEscape(f.code)
+		handoff = ""
+	}
+	if flow != nil && flow.appChallenge != "" {
+		// Back to the phone app by a redirect: browsers open app links from
+		// redirects, not from pages that move on by themselves.
+		if handoff != "" {
+			target = appRedirect + "?code=" + url.QueryEscape(handoff)
+		} else {
+			target = appRedirect + "?error=" + url.QueryEscape(strings.TrimPrefix(target, "/login?sso_error="))
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return nil
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	t := html.EscapeString(target)
@@ -332,27 +370,30 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 	return werr
 }
 
-// completeSSO checks the provider's answer and signs the user in. It
-// returns the organization, when known, for the activity log.
-func (s *Server) completeSSO(w http.ResponseWriter, r *http.Request) (string, error) {
+// completeSSO checks the provider's answer and signs the user in: in this
+// browser, or, for the phone app, by returning a one-time code. It returns
+// the flow, when known, for the activity log and the way back.
+func (s *Server) completeSSO(w http.ResponseWriter, r *http.Request) (*oidcFlow, string, error) {
 	q := r.URL.Query()
 	flow, ok := s.oidcFlows.take(q.Get("state"))
 	if !ok {
-		return "", ssoFail("expired", "unknown or expired state")
+		return nil, "", ssoFail("expired", "unknown or expired state")
 	}
-	c, err := r.Cookie(oidcCookie)
-	if err != nil {
-		return flow.tenantID, ssoFail("expired", "the sign-in was started in another browser (no cookie)")
-	}
-	if sum := sha256.Sum256([]byte(c.Value)); subtle.ConstantTimeCompare(sum[:], flow.binding[:]) != 1 {
-		return flow.tenantID, ssoFail("expired", "the sign-in was started in another browser (cookie mismatch)")
+	if flow.appChallenge == "" {
+		c, err := r.Cookie(oidcCookie)
+		if err != nil {
+			return &flow, "", ssoFail("expired", "the sign-in was started in another browser (no cookie)")
+		}
+		if sum := sha256.Sum256([]byte(c.Value)); subtle.ConstantTimeCompare(sum[:], flow.binding[:]) != 1 {
+			return &flow, "", ssoFail("expired", "the sign-in was started in another browser (cookie mismatch)")
+		}
 	}
 	if e := q.Get("error"); e != "" {
 		code := "failed"
 		if e == "access_denied" {
 			code = "denied"
 		}
-		return flow.tenantID, ssoFail(code, "the provider answered %s: %.200s", e, q.Get("error_description"))
+		return &flow, "", ssoFail(code, "the provider answered %s: %.200s", e, q.Get("error_description"))
 	}
 
 	var cfg oidcSettings
@@ -366,23 +407,24 @@ func (s *Server) completeSSO(w http.ResponseWriter, r *http.Request) (string, er
 		}
 		return err
 	}); err != nil {
-		return flow.tenantID, err
+		return &flow, "", err
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	pr, err := s.oidcCache.Discover(ctx, cfg.issuer, pol)
 	if err != nil {
-		return flow.tenantID, ssoFail("failed", "%v", err)
+		return &flow, "", ssoFail("failed", "%v", err)
 	}
 	raw, err := pr.Exchange(ctx, cfg.clientID, cfg.secret, flow.redirect, q.Get("code"), flow.verifier)
 	if err != nil {
-		return flow.tenantID, ssoFail("failed", "%v", err)
+		return &flow, "", ssoFail("failed", "%v", err)
 	}
 	claims, err := pr.Verify(ctx, raw, cfg.clientID, flow.nonce, time.Now())
 	if err != nil {
-		return flow.tenantID, ssoFail("failed", "%v", err)
+		return &flow, "", ssoFail("failed", "%v", err)
 	}
 
+	var handoff string
 	err = s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) error {
 		u, err := s.ssoUser(tx, r, flow.tenantID, pr.Issuer, cfg, claims)
 		if err != nil {
@@ -394,9 +436,57 @@ func (s *Server) completeSSO(w http.ResponseWriter, r *http.Request) (string, er
 		if err := s.audit(tx, r, u, u.TenantID, "auth.login", "With single sign-on"); err != nil {
 			return err
 		}
+		if flow.appChallenge != "" {
+			var err error
+			handoff, err = s.oidcHandoffs.put(ssoHandoff{userID: u.ID, challenge: flow.appChallenge}, 2*time.Minute)
+			return err
+		}
 		return s.startSessionSSO(w, r, tx, u, true)
 	})
-	return flow.tenantID, err
+	return &flow, handoff, err
+}
+
+type appExchangeRequest struct {
+	Code     string `json:"code"`
+	Verifier string `json:"verifier"`
+}
+
+// oidcAppExchange gives the phone app its session for a single sign-on
+// that finished in a browser tab: the one-time code from the redirect, and
+// the secret whose hash the app sent when it started.
+func (s *Server) oidcAppExchange(w http.ResponseWriter, r *http.Request) error {
+	var req appExchangeRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	key := "sso-app:" + limitIP(r)
+	if !s.openLimiter.Allow(key) {
+		return &problem{Status: http.StatusTooManyRequests, Title: "Too many attempts", Detail: "Wait 15 minutes and try again."}
+	}
+	s.openLimiter.Fail(key)
+	expired := badRequest("code", "The sign-in has expired. Start it again.")
+	h, ok := s.oidcHandoffs.take(req.Code)
+	if !ok {
+		return expired
+	}
+	sum := sha256.Sum256([]byte(req.Verifier))
+	if subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(h.challenge)) != 1 {
+		return expired
+	}
+	if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) error {
+		u, err := tx.UserByID(h.userID)
+		if err != nil {
+			return err
+		}
+		if u.Disabled || u.TenantDisabled {
+			return forbidden("This account is disabled. Contact your administrator.")
+		}
+		return s.startSessionSSO(w, r, tx, u, true)
+	}); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	return nil
 }
 
 // ssoUser finds or creates the user a provider account signs in as.

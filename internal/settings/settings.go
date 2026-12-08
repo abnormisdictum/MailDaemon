@@ -86,6 +86,12 @@ var Registry = []Def{
 	{Key: "auth.session_hours", Scope: Platform, Group: "Security", Label: "Session lifetime (hours)",
 		Help: "How long a sign-in lasts before the user must sign in again. Applies to new sign-ins.",
 		Type: Int, Default: 12, Min: 1, Max: 720},
+	{Key: "auth.app_session_days", Scope: Platform, Group: "Security", Label: "App session lifetime (days)",
+		Help: "How long a sign-in in the MailDaemon phone app lasts. Users can end it under Account → Signed-in devices.",
+		Type: Int, Default: 30, Min: 1, Max: 365},
+	{Key: "push.allow_private", Scope: Platform, Group: "Push notifications", Label: "Allow push gateways on private networks",
+		Help: "Lets organizations send phone notifications through a UnifiedPush gateway (such as ntfy) at a private address (10.x, 172.16-31.x, 192.168.x), and over plain http:// there. Off, gateways must be public and use https://. Loopback and link-local addresses are always refused.",
+		Type: Bool, Default: false},
 	{Key: "auth.min_password_length", Scope: Platform, Group: "Security", Label: "Minimum password length",
 		Help: "Applies whenever a password is set or changed. Existing passwords keep working.",
 		Type: Int, Default: 12, Min: 8, Max: 128},
@@ -176,6 +182,12 @@ var Registry = []Def{
 	{Key: "oidc.required", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Members must sign in through the provider",
 		Help: "Members can no longer sign in with a password or passkey here. Administrators still can, so a broken provider cannot lock everyone out. Two-factor sign-in for single sign-on is then up to the provider.",
 		Type: Bool, Default: false},
+	{Key: "push.enabled", Scope: Tenant, Group: "Push notifications (UnifiedPush)", Label: "Send phone notifications",
+		Help: "Users of the MailDaemon Android app get a notification for new mail in their inboxes, through a UnifiedPush distributor app on their phone (such as ntfy) and its gateway. Notifications are end-to-end encrypted (Web Push), so the gateway cannot read them.",
+		Type: Bool, Default: false},
+	{Key: "push.gateways", Scope: Tenant, Group: "Push notifications (UnifiedPush)", Label: "Allowed push gateways",
+		Help: "The UnifiedPush gateways your users' phones may use, separated by commas, for example https://ntfy.example.com or https://ntfy.sh. MailDaemon sends notifications only to addresses under these. For ntfy with access control, let everyone write to topics starting with up (auth-access: \"*:up*:write-only\").",
+		Type: String, Max: 2000, Check: checkGateways},
 	{Key: "auth.require_mfa", Scope: Tenant, Group: "Security", Label: "Require two-factor authentication for everyone",
 		Help: "Every user in this organization must add an authenticator app or a passkey the next time they sign in, and can do nothing else until they have. The platform may already require it for administrators or for everyone.",
 		Type: Bool, Default: false},
@@ -472,4 +484,37 @@ func ParseDomains(s string) ([]string, error) {
 func checkDomains(s string) (string, error) {
 	list, err := ParseDomains(s)
 	return strings.Join(list, ", "), err
+}
+
+// ParseGateways reads a list of push gateway URLs (scheme and host, and
+// optionally a path).
+func ParseGateways(s string) ([]*url.URL, error) {
+	var out []*url.URL
+	for _, f := range splitList(s) {
+		u, err := url.Parse(f)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("%q is not a gateway address such as https://ntfy.example.com.", f)
+		}
+		u.Host = strings.ToLower(u.Host)
+		if !strings.HasSuffix(u.Path, "/") {
+			u.Path += "/"
+		}
+		out = append(out, u)
+	}
+	if len(out) > 20 {
+		return nil, fmt.Errorf("List at most 20 gateways.")
+	}
+	return out, nil
+}
+
+func checkGateways(s string) (string, error) {
+	list, err := ParseGateways(s)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, len(list))
+	for i, u := range list {
+		parts[i] = strings.TrimSuffix(u.String(), "/")
+	}
+	return strings.Join(parts, ", "), nil
 }

@@ -102,12 +102,15 @@ func serve() int {
 	go tag.Run(ctx)
 	worker := mailsync.New(log, st, set)
 	engine := &rules.Engine{Store: st, Log: log, Kick: worker.Kick}
+	apiServer := api.New(log, st, set, worker, emb, tag, version, web.Handler())
+	notifier := apiServer.Notifier()
 	worker.OnStored = func(ctx context.Context, a store.MailAccount, ids []string) {
+		// Rules first, so phones hear only about mail still in the inbox.
 		engine.Process(ctx, actions.Actor{TenantID: a.TenantID, UserID: a.UserID}, ids)
+		notifier.NewMail(a.TenantID, a.UserID, ids)
 	}
 	worker.OnNewMail = func() { emb.Kick(); tag.Kick() }
 	go worker.Run(ctx)
-	apiServer := api.New(log, st, set, worker, emb, tag, version, web.Handler())
 	token, err := apiServer.PrepareSetup(ctx)
 	if err != nil {
 		log.Error("setup check failed", "err", err)

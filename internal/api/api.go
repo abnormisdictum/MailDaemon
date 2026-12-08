@@ -16,6 +16,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/embedder"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/oidc"
+	"github.com/abnormisdictum/maildaemon/internal/push"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 	"github.com/abnormisdictum/maildaemon/internal/tagger"
@@ -56,6 +57,8 @@ type Server struct {
 	proxyNets   []*net.IPNet // trusted reverse proxies
 	proxyLoaded time.Time
 
+	push              *push.Notifier
+	oidcHandoffs      ttlStore[ssoHandoff] // single sign-ins finished for the phone app
 	oidcCache         oidc.Cache
 	oidcFlows         ttlStore[oidcFlow] // single sign-ins waiting for the provider
 	oidcAllowLoopback bool               // tests only
@@ -74,6 +77,7 @@ func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mails
 		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
 		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
 		openLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
+		push: push.New(log, st, set, set.Sealer),
 	}
 }
 
@@ -148,6 +152,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/passkey", s.handle(s.passkeyLogin))
 	mux.HandleFunc("POST /api/v1/auth/oidc/start", s.handle(s.oidcStart))
 	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handle(s.oidcCallback))
+	mux.HandleFunc("POST /api/v1/auth/oidc/app", s.handle(s.oidcAppExchange))
 
 	// Every signed-in user.
 	mux.HandleFunc("GET /api/v1/me", s.authed(pendingPassword, s.me))
@@ -201,6 +206,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/mail/rules/{id}", s.authed(anyUser, s.deleteRule))
 	mux.HandleFunc("POST /api/v1/mail/rules/{id}/run", s.authed(anyUser, s.slow(5*time.Minute, s.runRule)))
 	mux.HandleFunc("GET /api/v1/me/prefs", s.authed(anyUser, s.getPrefs))
+	mux.HandleFunc("GET /api/v1/me/push", s.authed(anyUser, s.pushStatus))
+	mux.HandleFunc("POST /api/v1/me/push/devices", s.authed(anyUser, s.savePushDevice))
+	mux.HandleFunc("PUT /api/v1/me/push/devices/{id}", s.authed(anyUser, s.savePushDevice))
+	mux.HandleFunc("DELETE /api/v1/me/push/devices/{id}", s.authed(anyUser, s.deletePushDevice))
+	mux.HandleFunc("POST /api/v1/me/push/devices/{id}/test", s.authed(anyUser, s.slow(time.Minute, s.testPushDevice)))
 	mux.HandleFunc("PUT /api/v1/me/prefs", s.authed(anyUser, s.savePrefs))
 	mux.HandleFunc("POST /api/v1/ai/proposals/{id}", s.authed(anyUser, s.slow(5*time.Minute, s.executeProposal)))
 	mux.HandleFunc("DELETE /api/v1/ai/proposals/{id}", s.authed(anyUser, s.discardProposal))
@@ -258,3 +268,6 @@ func (s *Server) audit(tx *store.Tx, r *http.Request, actor *store.User, tenantI
 	}
 	return tx.Audit(e)
 }
+
+// Notifier sends phone notifications; the sync worker calls it for new mail.
+func (s *Server) Notifier() *push.Notifier { return s.push }

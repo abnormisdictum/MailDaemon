@@ -53,7 +53,7 @@ func apiRoutes(t *testing.T) []route {
 var publicRoutes = map[string]bool{
 	"GET /bootstrap": true, "POST /setup": true, "POST /auth/login": true, "POST /auth/logout": true,
 	"POST /auth/mfa": true, "POST /auth/passkey/options": true, "POST /auth/passkey": true,
-	"POST /auth/oidc/start": true, "GET /auth/oidc/callback": true,
+	"POST /auth/oidc/start": true, "GET /auth/oidc/callback": true, "POST /auth/oidc/app": true,
 }
 
 func (r route) key() string { return r.method + " " + r.path }
@@ -169,6 +169,9 @@ func TestNoRouteReachesAnotherUsersMail(t *testing.T) {
 		"POST /mail/rules/{id}/run":                {},
 		"DELETE /me/sessions/{id}":                 {},
 		"DELETE /me/passkeys/{id}":                 {},
+		"PUT /me/push/devices/{id}":                {body: map[string]any{"name": "x", "endpoint": "https://ntfy.sh/upX", "p256dh": "x", "auth": "x"}},
+		"DELETE /me/push/devices/{id}":             {},
+		"POST /me/push/devices/{id}/test":          {},
 		"POST /ai/proposals/{id}":                  {},
 		"DELETE /ai/proposals/{id}":                {idempotent: true},
 		"PATCH /admin/users/{id}":                  {}, // covered by the tenant tests

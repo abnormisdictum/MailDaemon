@@ -462,6 +462,58 @@ const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
 
 // ---- account ----
 
+// pushCard lists the phones that get notifications from the app, with a
+// test and removal.
+function pushCard() {
+  const card = h("section", { class: "card", id: "phones" }, h("h2", null, icon("cellphone", { size: 22 }), "Phone notifications"),
+    h("p", { class: "muted" }, "Loading…"));
+  const load = async () => {
+    const st = await api("GET", "/me/push");
+    const list = st.devices.length ? h("ul", { class: "device-list" }, st.devices.map((d) => {
+      const result = h("span", { class: "small" });
+      const test = h("button", { type: "button", class: "small", onclick: async () => {
+        test.disabled = true;
+        result.className = "small muted";
+        result.textContent = "Sending…";
+        try {
+          await api("POST", `/me/push/devices/${d.id}/test`);
+          result.className = "small ok-text";
+          result.textContent = "Sent. Check the phone.";
+        } catch (err) {
+          result.className = "small bad-text";
+          result.textContent = err.message;
+          if (err.status === 502) setTimeout(() => load().catch(() => {}), 1500);
+        } finally {
+          test.disabled = false;
+        }
+      } }, "Send a test");
+      const remove = h("button", { type: "button", class: "small danger", onclick: () => confirmAction({
+        title: `Stop notifications to ${d.name}?`, message: "The phone no longer gets notifications until the app registers again.",
+        confirmLabel: "Remove",
+        action: async () => { await api("DELETE", `/me/push/devices/${d.id}`); toast(`${d.name} removed.`); await load(); },
+      }) }, "Remove");
+      let gateway = "";
+      try { gateway = new URL(d.endpoint).host; } catch { /* shown without */ }
+      return h("li", { class: "device" },
+        icon("cellphone", { size: 28, cls: "muted" }),
+        h("div", { class: "grow" },
+          h("div", { class: "cell-main" }, d.name, d.only_important ? badge("Important mail only") : null),
+          h("div", { class: "cell-sub" }, [`Through ${gateway}`, d.last_sent_at ? `last notified ${fmtAgo(d.last_sent_at)}` : "not notified yet"].join(" · ")),
+          d.last_error ? h("div", { class: "small bad-text" }, d.last_error) : null,
+          result),
+        h("div", { class: "toolbar" }, test, remove));
+    })) : h("p", null, st.available
+      ? "No phone yet. Install the MailDaemon app on your Android phone, sign in, and turn on notifications there."
+      : st.reason);
+    card.replaceChildren(card.firstChild,
+      h("p", { class: "muted" }, "New mail in your inboxes is sent to the MailDaemon app on your phones through UnifiedPush (for example with ntfy), encrypted end to end."),
+      list,
+      st.available ? h("p", { class: "muted small" }, `Gateways allowed by your organization: ${st.gateways.join(", ")}.`) : null);
+  };
+  load().catch((err) => card.append(h("p", { class: "result bad" }, err.message)));
+  return card;
+}
+
 async function accountView(main) {
   const me = state.me;
   main.append(pageHead("Account", "Your profile, password, two-factor authentication, appearance and signed-in devices."));
@@ -492,6 +544,7 @@ async function accountView(main) {
   const sessions = h("div", null, h("p", { class: "muted" }, "Loading…"));
   const ai = hasMail() ? h("section", { class: "card", id: "ai" }, h("h2", null, "AI"), h("p", { class: "muted" }, "Loading…")) : null;
   if (ai) aiSettingsCard().then((card) => ai.replaceWith(card)).catch((err) => ai.append(h("p", { class: "result bad" }, err.message)));
+  const phones = hasMail() ? pushCard() : null;
 
   main.append(
     h("section", { class: "card" }, h("h2", null, "Profile"), h("p", { class: "muted" }, "How you appear to others."), profile),
@@ -501,6 +554,7 @@ async function accountView(main) {
     Object.assign(securityCard(), { id: "security" }),
     h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
     ai,
+    phones,
     h("section", { class: "card", id: "sessions" }, h("h2", null, "Signed-in devices"),
       h("p", { class: "muted" }, "Sign out any device you do not recognize."), sessions));
 
@@ -1000,6 +1054,8 @@ const ACTION_LABEL = {
   "auth.login": "Signed in",
   "auth.login_failed": "Failed sign-in",
   "auth.sso_failed": "Failed single sign-on",
+  "push.device_added": "Added a phone for notifications",
+  "push.device_removed": "Removed a phone for notifications",
   "user.sso_linked": "Linked a single sign-on account",
   "auth.mfa_failed": "Failed two-factor check",
   "user.mfa_added": "Turned on two-factor",

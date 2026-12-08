@@ -19,13 +19,13 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/abnormisdictum/maildaemon/internal/netpolicy"
 )
 
 // Error is a problem with the provider or a sign-in; its text is for
@@ -37,28 +37,10 @@ func (e *Error) Error() string { return e.Msg }
 func fail(format string, a ...any) error { return &Error{fmt.Sprintf(format, a...)} }
 
 // Policy says which provider addresses may be reached.
-type Policy struct {
-	AllowPrivate  bool // private networks, and plain http:// there
-	AllowLoopback bool // tests only
-}
-
-func (p Policy) checkIP(ip net.IP) error {
-	switch {
-	case ip.IsLoopback() && p.AllowLoopback:
-		return nil
-	case ip.IsLoopback(), ip.IsUnspecified(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(),
-		ip.IsMulticast(), ip.IsInterfaceLocalMulticast():
-		return fmt.Errorf("address %s is not allowed", ip)
-	case (ip.IsPrivate() || cgnat.Contains(ip)) && !p.AllowPrivate:
-		return fmt.Errorf("address %s is on a private network; a platform administrator can allow identity providers on private networks", ip)
-	}
-	return nil
-}
-
-var cgnat = &net.IPNet{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)}
+type Policy = netpolicy.Policy
 
 // checkURL requires https://, or http:// when private networks are allowed.
-func (p Policy) checkURL(raw, what string) (*url.URL, error) {
+func checkURL(p Policy, raw, what string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fail("The provider's %s is not a valid URL.", what)
@@ -69,29 +51,17 @@ func (p Policy) checkURL(raw, what string) (*url.URL, error) {
 	return u, nil
 }
 
-// Client returns an HTTP client that only connects where the policy allows,
+// client returns an HTTP client that only connects where the policy allows,
 // checked on the resolved address of every connection (redirects too).
-func (p Policy) Client() *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return err
-		}
-		ip := net.ParseIP(host)
-		if ip == nil {
-			return fmt.Errorf("bad address %s", host)
-		}
-		return p.checkIP(ip)
-	}}
+func client(p Policy) *http.Client {
 	return &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{Proxy: nil, DialContext: dialer.DialContext, ForceAttemptHTTP2: true,
-			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 10 * time.Second, MaxIdleConns: 10},
+		Timeout:   15 * time.Second,
+		Transport: p.Transport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")
 			}
-			_, err := p.checkURL(req.URL.String(), "redirect")
+			_, err := checkURL(p, req.URL.String(), "redirect")
 			return err
 		},
 	}
@@ -182,10 +152,10 @@ func (c *Cache) Forget() {
 }
 
 func discover(ctx context.Context, issuer string, p Policy) (*Provider, error) {
-	if _, err := p.checkURL(issuer, "issuer URL"); err != nil {
+	if _, err := checkURL(p, issuer, "issuer URL"); err != nil {
 		return nil, err
 	}
-	hc := p.Client()
+	hc := client(p)
 	var meta struct {
 		Issuer        string   `json:"issuer"`
 		Authorization string   `json:"authorization_endpoint"`
@@ -208,7 +178,7 @@ func discover(ctx context.Context, issuer string, p Policy) (*Provider, error) {
 		if u == "" {
 			return nil, fail("The provider publishes no %s.", what)
 		}
-		if _, err := p.checkURL(u, what); err != nil {
+		if _, err := checkURL(p, u, what); err != nil {
 			return nil, err
 		}
 	}
