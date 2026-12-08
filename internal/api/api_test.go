@@ -120,6 +120,32 @@ func (c *client) do(method, path string, body any, out any) int {
 	return resp.StatusCode
 }
 
+// stream posts a JSON request and returns the NDJSON events of the answer.
+func (c *client) stream(path string, body any) []map[string]any {
+	c.t.Helper()
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", c.srv.URL+"/api/v1"+path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/x-ndjson" {
+		c.t.Fatalf("POST %s: %d %s", path, resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var events []map[string]any
+	dec := json.NewDecoder(resp.Body)
+	for dec.More() {
+		var e map[string]any
+		if err := dec.Decode(&e); err != nil {
+			c.t.Fatal(err)
+		}
+		events = append(events, e)
+	}
+	return events
+}
+
 func (c *client) expect(want int, method, path string, body any, out any) {
 	c.t.Helper()
 	if got := c.do(method, path, body, out); got != want {

@@ -48,12 +48,75 @@ export async function api(method, path, body) {
   }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data.detail && !data.title) {
+    data.detail = res.status === 502 || res.status === 504
+      ? `The request failed (HTTP ${res.status}): the server, or a reverse proxy in front of it, gave up waiting. If you use a reverse proxy, raise its timeout to at least 6 minutes.`
+      : `The request failed (HTTP ${res.status}).`;
+  }
   if (!res.ok) {
     const err = new ApiError({ status: res.status, ...data });
     if (["unauthenticated", "password_change_required", "mfa_setup_required"].includes(err.code)) onAuthError(err);
     throw err;
   }
   return data;
+}
+
+// apiStream posts a request whose answer streams as newline-delimited JSON
+// events (see the AI endpoints). onEvent gets every event; the "done" event
+// is returned, and an "error" event is thrown as an ApiError.
+export async function apiStream(path, body, onEvent) {
+  let res;
+  try {
+    res = await fetch("/api/v1" + path, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, stream: true }),
+    });
+  } catch {
+    throw new ApiError({ status: 0, detail: "Cannot reach the server. Check your network connection." });
+  }
+  if (!res.ok || !(res.headers.get("Content-Type") || "").startsWith("application/x-ndjson")) {
+    const data = await res.json().catch(() => ({}));
+    if (!data.detail && !data.title) {
+      data.detail = res.status === 502 || res.status === 504
+        ? `The request failed (HTTP ${res.status}): the server, or a reverse proxy in front of it, gave up waiting.`
+        : `The request failed (HTTP ${res.status}).`;
+    }
+    const err = new ApiError({ status: res.status, ...data });
+    if (["unauthenticated", "password_change_required", "mfa_setup_required"].includes(err.code)) onAuthError(err);
+    throw err;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    let chunk;
+    try { chunk = await reader.read(); } catch {
+      throw new ApiError({ detail: "The connection to the server was lost while the answer was being written. Try again." });
+    }
+    buf += decoder.decode(chunk.value || new Uint8Array(), { stream: !chunk.done });
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const ev = JSON.parse(line);
+      if (ev.type === "error") throw new ApiError({ status: 502, title: ev.title, detail: ev.detail });
+      if (onEvent) onEvent(ev);
+      if (ev.type === "done") { reader.cancel().catch(() => {}); return ev; }
+    }
+    if (chunk.done) throw new ApiError({ detail: "The answer ended unexpectedly. A reverse proxy may have cut the connection; try again." });
+  }
+}
+
+// streamText keeps the visible text of a streamed answer: delta events
+// append, thinking events report progress. render(text, thinking) runs on
+// each change.
+export function streamText(render) {
+  let text = "";
+  return (ev) => {
+    if (ev.type === "delta") { text += ev.text; render(text, false); }
+    else if (ev.type === "thinking" && !text) render("", true);
+  };
 }
 
 // ---- toasts ----

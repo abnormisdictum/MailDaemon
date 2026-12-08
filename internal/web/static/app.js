@@ -140,7 +140,7 @@ function render() {
 // ---- layout ----
 
 const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
-const THEME_ICON = { system: "◐", light: "☀", dark: "☾" };
+const THEME_ICON = { system: "Auto", light: "Light", dark: "Dark" };
 
 function themeButton() {
   const btn = h("button", { class: "ghost small theme-btn", type: "button" });

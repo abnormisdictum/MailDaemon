@@ -2,7 +2,7 @@
 // Mail is shown as plain text only: HTML is never rendered, which blocks
 // tracking images, scripts and phishing layouts.
 import {
-  h, api, ApiError, toast, field, bindForm, formError, openDialog, confirmAction,
+  h, api, apiStream, streamText, ApiError, toast, field, bindForm, formError, openDialog, confirmAction,
   fmtDateTime, fmtAgo,
 } from "./lib.js";
 
@@ -301,9 +301,14 @@ export async function mailView(main) {
     const box = reader.querySelector(".ai-summary");
     btn.disabled = true;
     box.hidden = false;
-    box.replaceChildren(h("p", { class: "muted small" }, "Summarizing…"));
+    const status = h("p", { class: "muted small" }, "Summarizing…");
+    const text = h("p", { class: "ai-text" });
+    box.replaceChildren(h("h3", { class: "subhead" }, "Summary"), text, status);
     try {
-      const r = await api("POST", "/ai/summarize", { message_id: m.id });
+      const r = await apiStream("/ai/summarize", { message_id: m.id }, streamText((t, thinking) => {
+        text.textContent = t;
+        status.textContent = thinking ? "The model is thinking…" : "Writing…";
+      }));
       box.replaceChildren(h("h3", { class: "subhead" }, "Summary"), h("p", { class: "ai-text" }, r.summary), aiNote(r.model));
     } catch (err) {
       box.replaceChildren(h("p", { class: "result bad" }, err.message));
@@ -320,7 +325,11 @@ export async function mailView(main) {
       btn.disabled = true;
       out.textContent = "Writing a draft…";
       try {
-        const r = await api("POST", "/ai/draft", { message_id: sourceID, instruction: instr.value });
+        const r = await apiStream("/ai/draft", { message_id: sourceID, instruction: instr.value }, streamText((t, thinking) => {
+          if (thinking) { out.textContent = "The model is thinking…"; return; }
+          body.value = t + "\n" + quote;
+          out.textContent = "Writing a draft…";
+        }));
         body.value = r.body + "\n" + quote;
         out.textContent = `Draft written by AI (${r.model}). Read it before sending.`;
         body.focus();
@@ -354,7 +363,9 @@ export async function mailView(main) {
 
       const drawHistory = () => history.replaceChildren(...st.aiHistory.map((e) => h("div", { class: "ai-entry" },
         h("p", { class: "ai-q" }, e.question),
-        e.pending ? h("p", { class: "muted small" }, "Thinking…") : e.error ? h("p", { class: "result bad" }, e.error) : [
+        e.pending ? [e.partial ? h("p", { class: "ai-text" }, e.partial) : null,
+          h("p", { class: "muted small" }, e.partial ? "Writing…" : e.thinking ? "The model is thinking…" : "Searching your mail and asking the model…")]
+        : e.error ? h("p", { class: "result bad" }, e.error) : [
           h("p", { class: "ai-text" }, e.answer),
           e.sources.length ? h("div", { class: "ai-sources" }, h("span", { class: "muted small" }, "Sources: "),
             e.sources.map((d, i) => h("button", { type: "button", class: "small", title: `${d.from_name || d.from_address}, ${fmtDateTime(d.date)}`,
@@ -383,7 +394,12 @@ export async function mailView(main) {
         drawHistory();
         question.value = "";
         try {
-          const r = await api("POST", "/ai/ask", { question: q, model: v.model, message_id: v.use_open && st.open ? st.open.id : "" });
+          const r = await apiStream("/ai/ask", { question: q, model: v.model, message_id: v.use_open && st.open ? st.open.id : "" },
+            streamText((t, thinking) => {
+              Object.assign(entry, { partial: t, thinking });
+              drawHistory();
+              history.lastChild?.scrollIntoView({ block: "nearest" });
+            }));
           Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources, model: r.model, search: r.search, search_note: r.search_note });
         } catch (err) {
           Object.assign(entry, { pending: false, error: err.message });

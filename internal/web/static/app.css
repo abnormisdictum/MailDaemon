@@ -126,7 +126,7 @@ p { margin: 0; }
 .brand img { width: 24px; height: 24px; }
 
 .nav { display: flex; gap: 0.25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-.theme-btn { font-size: 1.3rem; line-height: 1; width: 2.2rem; padding-left: 0; padding-right: 0; }
+.theme-btn { min-width: 3.2rem; }
 
 .nav a {
   padding: 0.4rem 0.75rem;

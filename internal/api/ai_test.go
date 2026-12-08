@@ -26,12 +26,26 @@ func TestAI(t *testing.T) {
 			var req struct {
 				Model    string                     `json:"model"`
 				Messages []struct{ Content string } `json:"messages"`
+				Stream   bool                       `json:"stream"`
 			}
 			json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			lastPrompt, lastModel, lastSystem = req.Messages[len(req.Messages)-1].Content, req.Model, req.Messages[0].Content
 			mu.Unlock()
-			w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"The invoice is due Friday [1]."}}]}`))
+			switch {
+			case req.Stream && req.Model == "nostream":
+				w.WriteHeader(400)
+				w.Write([]byte(`{"error":{"message":"stream is not supported"}}`))
+			case req.Stream:
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, part := range []string{"<think>checking</think>", "The invoice is ", "due Friday [1]."} {
+					b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]string{"content": part}}}})
+					w.Write([]byte("data: " + string(b) + "\n\n"))
+				}
+				w.Write([]byte("data: [DONE]\n\n"))
+			default:
+				w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"The invoice is due Friday [1]."}}]}`))
+			}
 		}
 	}))
 	defer llm.Close()
@@ -140,6 +154,24 @@ func TestAI(t *testing.T) {
 		return err
 	})
 	a.expect(404, "POST", "/ai/summarize", map[string]string{"message_id": otherID}, nil)
+
+	// Streamed to the browser as newline-delimited JSON.
+	events := a.stream("/ai/summarize", map[string]any{"message_id": ans.Sources[0].ID, "stream": true})
+	var deltas string
+	for _, e := range events {
+		if e["type"] == "delta" {
+			deltas += e["text"].(string)
+		}
+	}
+	last := events[len(events)-1]
+	if events[0]["type"] != "start" || deltas != "The invoice is due Friday [1]." || last["type"] != "done" || last["summary"] != deltas {
+		t.Fatalf("stream events: %v", events)
+	}
+	// A model that refuses to stream falls back to a plain completion.
+	events = a.stream("/ai/summarize", map[string]any{"message_id": ans.Sources[0].ID, "stream": true, "model": "nostream"})
+	if last := events[len(events)-1]; last["type"] != "done" || last["summary"] != "The invoice is due Friday [1]." {
+		t.Fatalf("fallback events: %v", events)
+	}
 
 	// Administrators' system prompts go into the system message, platform
 	// first, with the data rule still last.

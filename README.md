@@ -238,6 +238,14 @@ three features:
    (*System settings → AI*) comes first, then the organization's
    (*Settings → AI*).
 
+**Streaming:** answers appear while the model writes them, and reasoning
+models show "The model is thinking…" until their answer starts. MailDaemon
+asks the AI server for a streamed reply and falls back by itself to a plain
+completion when a server or model cannot stream (it remembers this for an
+hour). A request may take up to 5 minutes. If you use a reverse proxy, turn
+off response buffering for `/api/v1/ai/` (MailDaemon sends
+`X-Accel-Buffering: no` for nginx) and allow at least 6 minutes.
+
 **Semantic search index:**
 - **What's indexed:** a background job embeds each message for
   organizations that allow AI, newest first. It sends the subject, sender

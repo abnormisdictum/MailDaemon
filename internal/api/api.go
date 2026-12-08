@@ -32,6 +32,9 @@ type Server struct {
 	flowOnce  sync.Once
 	flows     *flowStore
 
+	noStreamMu sync.Mutex
+	noStream   map[string]time.Time // AI server+model pairs that cannot stream, until when
+
 	mfaSteps   ttlStore[mfaStep]   // sign-ins waiting for a second factor
 	challenges ttlStore[challenge] // passkey challenges
 
@@ -139,7 +142,7 @@ func (s *Server) Handler() http.Handler {
 	// Mail (each user's own accounts and messages).
 	mux.HandleFunc("GET /api/v1/mail/accounts", s.authed(anyUser, s.listAccounts))
 	mux.HandleFunc("POST /api/v1/mail/accounts", s.authed(anyUser, s.createAccount))
-	mux.HandleFunc("POST /api/v1/mail/accounts/test", s.authed(anyUser, s.testAccount))
+	mux.HandleFunc("POST /api/v1/mail/accounts/test", s.authed(anyUser, s.slow(time.Minute, s.testAccount)))
 	mux.HandleFunc("PUT /api/v1/mail/accounts/{id}", s.authed(anyUser, s.updateAccount))
 	mux.HandleFunc("DELETE /api/v1/mail/accounts/{id}", s.authed(anyUser, s.deleteAccount))
 	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/sync", s.authed(anyUser, s.syncAccountNow))
@@ -149,7 +152,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/mail/messages/{id}", s.authed(anyUser, s.updateMessage))
 	mux.HandleFunc("GET /api/v1/mail/messages/{id}/raw", s.authed(anyUser, s.rawMessage))
 	mux.HandleFunc("GET /api/v1/mail/parts/{id}/content", s.authed(anyUser, s.partContent))
-	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.sendMessage))
+	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.slow(4*time.Minute, s.sendMessage)))
 	mux.HandleFunc("DELETE /api/v1/mail/messages/{id}", s.authed(anyUser, s.deleteMessage))
 	mux.HandleFunc("POST /api/v1/mail/messages/{id}/move", s.authed(anyUser, s.moveMessage))
 	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/changes", s.authed(anyUser, s.accountChanges))
@@ -160,9 +163,9 @@ func (s *Server) Handler() http.Handler {
 	// AI (each user's own mail, when their organization allows it).
 	mux.HandleFunc("GET /api/v1/ai/status", s.authed(anyUser, s.aiStatus))
 	mux.HandleFunc("GET /api/v1/ai/models", s.authed(anyUser, s.aiModels))
-	mux.HandleFunc("POST /api/v1/ai/ask", s.authed(anyUser, s.aiAsk))
-	mux.HandleFunc("POST /api/v1/ai/summarize", s.authed(anyUser, s.aiSummarize))
-	mux.HandleFunc("POST /api/v1/ai/draft", s.authed(anyUser, s.aiDraft))
+	mux.HandleFunc("POST /api/v1/ai/ask", s.authed(anyUser, s.slow(aiTimeout+time.Minute, s.aiAsk)))
+	mux.HandleFunc("POST /api/v1/ai/summarize", s.authed(anyUser, s.slow(aiTimeout+time.Minute, s.aiSummarize)))
+	mux.HandleFunc("POST /api/v1/ai/draft", s.authed(anyUser, s.slow(aiTimeout+time.Minute, s.aiDraft)))
 
 	// Organization (tenant) admins.
 	mux.HandleFunc("GET /api/v1/admin/users", s.authed(tenantAdmin, s.listUsers))
@@ -184,7 +187,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/platform/tenants/{id}/membership", s.authed(platformAdmin, s.leaveTenant))
 	mux.HandleFunc("GET /api/v1/platform/settings", s.authed(platformAdmin, s.platformSettings))
 	mux.HandleFunc("PUT /api/v1/platform/settings", s.authed(platformAdmin, s.putPlatformSettings))
-	mux.HandleFunc("POST /api/v1/platform/settings/test-localai", s.authed(platformAdmin, s.testLocalAI))
+	mux.HandleFunc("POST /api/v1/platform/settings/test-localai", s.authed(platformAdmin, s.slow(time.Minute, s.testLocalAI)))
 	mux.HandleFunc("GET /api/v1/platform/audit", s.authed(platformAdmin, s.platformAudit))
 	mux.HandleFunc("GET /api/v1/platform/ai/index", s.authed(platformAdmin, s.aiIndexStatus))
 
