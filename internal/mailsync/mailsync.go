@@ -42,6 +42,9 @@ type Worker struct {
 	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
 	MicrosoftAuthority string
 
+	// OnNewMail, if set, is called after a sync stored new messages.
+	OnNewMail func()
+
 	allowLoopback bool // tests only
 }
 
@@ -131,6 +134,9 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 		}); err != nil {
 			w.log.Warn("cannot record sync result", "account", a.ID, "err", err)
 		}
+	}
+	if stats.stored > 0 && w.OnNewMail != nil {
+		w.OnNewMail()
 	}
 	w.log.Info("mail sync finished", "account", a.ID, "protocol", a.InProtocol, "new", stats.stored,
 		"skipped", stats.skipped, "seconds", int(time.Since(start).Seconds()), "error", status)

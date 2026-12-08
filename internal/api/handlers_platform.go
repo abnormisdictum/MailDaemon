@@ -167,8 +167,10 @@ func (s *Server) platformAudit(w http.ResponseWriter, r *http.Request) error {
 }
 
 type testLocalAIRequest struct {
-	URL    string  `json:"url"`
-	APIKey *string `json:"api_key"` // nil: use the stored key
+	URL            string  `json:"url"`
+	APIKey         *string `json:"api_key"` // nil: use the stored key
+	EmbeddingModel string  `json:"embedding_model"`
+	EmbeddingDims  int     `json:"embedding_dimensions"`
 }
 
 // testLocalAI checks that a LocalAI server answers GET /v1/models, using the
@@ -203,6 +205,23 @@ func (s *Server) testLocalAI(w http.ResponseWriter, r *http.Request) error {
 	if len(models) == 0 {
 		detail = "Connected, but the server offers no models. Install a model in LocalAI first."
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": len(models) > 0, "detail": detail, "models": models})
+	resp := map[string]any{"ok": len(models) > 0, "detail": detail, "models": models}
+	if req.EmbeddingModel != "" {
+		ectx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		_, err := ai.Client{BaseURL: u.String(), APIKey: key}.Embed(ectx, req.EmbeddingModel, req.EmbeddingDims, []string{"MailDaemon embedding test"})
+		var dimErr *ai.DimensionError
+		switch {
+		case !s.embed.Available():
+			resp["embedding_ok"], resp["embedding_detail"] = false, "The database has no pgvector extension, so semantic search is off. Run the database with the pgvector/pgvector image."
+		case err == nil:
+			resp["embedding_ok"], resp["embedding_detail"] = true, fmt.Sprintf("The embedding model works and returns %d dimensions.", req.EmbeddingDims)
+		case errors.As(err, &dimErr):
+			resp["embedding_ok"], resp["embedding_detail"], resp["embedding_dims"] = false, err.Error(), dimErr.Got
+		default:
+			resp["embedding_ok"], resp["embedding_detail"] = false, "Embedding test failed: "+err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 	return nil
 }

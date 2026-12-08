@@ -164,8 +164,9 @@ is fuzz-tested.
 MailDaemon uses your own LocalAI server (or any OpenAI-compatible one) for
 three features:
 - **Ask AI:** answers questions about your mail. The most relevant messages
-  are found with PostgreSQL full-text search and given to the model. The
-  answer cites them, and the citations open the message.
+  are given to the model, and the answer cites them; the citations open the
+  message. Messages are found with semantic search (pgvector, by meaning)
+  combined with PostgreSQL full-text search (by keywords).
 - **Summarize:** bullet points above any message.
 - **Draft with AI:** writes a reply, with an optional instruction such as
   "accept, and suggest Tuesday instead".
@@ -174,8 +175,24 @@ three features:
 1. A platform administrator enters the LocalAI URL in *System settings → AI*,
    presses *Test connection* to list the server's models, and picks the
    *Default model*. Users can choose another model per question in *Ask AI*.
-2. AI is off for each organization until its administrator turns on
+2. Optionally enter an *Embedding model* and its *Embedding dimensions* (for
+   example `all-MiniLM-L6-v2` with 384) to turn on semantic search.
+   *Test connection* checks the model and reports its real dimension count.
+3. AI is off for each organization until its administrator turns on
    *Settings → Allow the AI assistant*.
+
+**Semantic search index:**
+- **What's indexed:** a background job embeds each message (subject, sender
+  and the first 2,000 characters) for organizations that allow AI, newest
+  first. System settings shows its progress.
+- **Storage:** embeddings live in `message_embeddings`. The column holds
+  vectors of any size, and each dimension count gets its own partial HNSW
+  index, up to 2,000 dimensions.
+- **Changes:** changing the model or dimensions re-indexes everything.
+  Turning AI off for an organization deletes its embeddings.
+- **Requirement:** the database needs the pgvector extension. The compose
+  file's `pgvector/pgvector` image provides it. Without it, MailDaemon falls
+  back to keyword search.
 
 **Safety:**
 - The model only ever sees the asking user's own mail.

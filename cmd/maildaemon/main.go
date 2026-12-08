@@ -18,6 +18,7 @@ import (
 
 	"github.com/abnormisdictum/maildaemon/internal/api"
 	"github.com/abnormisdictum/maildaemon/internal/config"
+	"github.com/abnormisdictum/maildaemon/internal/embedder"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
@@ -82,10 +83,22 @@ func serve() int {
 		return 1
 	}
 
+	vectors, err := st.EnsureVectorSchema(ctx)
+	if err != nil {
+		log.Error("cannot prepare semantic search", "err", err)
+		return 1
+	}
+	if !vectors {
+		log.Warn("the database has no pgvector extension; semantic search is off (use the pgvector/pgvector image)")
+	}
+
 	set := &settings.Service{Sealer: sealer}
+	emb := embedder.New(log, st, set, vectors)
+	go emb.Run(ctx)
 	worker := mailsync.New(log, st, set)
+	worker.OnNewMail = emb.Kick
 	go worker.Run(ctx)
-	apiServer := api.New(log, st, set, worker, version, web.Handler())
+	apiServer := api.New(log, st, set, worker, emb, version, web.Handler())
 	token, err := apiServer.PrepareSetup(ctx)
 	if err != nil {
 		log.Error("setup check failed", "err", err)

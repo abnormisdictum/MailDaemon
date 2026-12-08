@@ -176,6 +176,22 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// Semantic search: embed the question with the embedding model.
+	var qvec []float32
+	var embedModel, searchNote string
+	searchMode := "keyword"
+	if cfg, err := s.embed.Config(r.Context()); err == nil && s.embed.Ready(cfg) {
+		if _, _, reason, _ := s.aiAccess(r, ""); reason == "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			vecs, err := cfg.Client.Embed(ctx, cfg.Model, cfg.Dims, []string{q})
+			cancel()
+			if err == nil {
+				qvec, embedModel, searchMode = vecs[0], cfg.Model, "semantic"
+			} else {
+				searchNote = "Semantic search failed, so messages were found by keywords only: " + err.Error()
+			}
+		}
+	}
 	var docs []store.AIDoc
 	err = s.withMail(r, func(tx *store.Tx) error {
 		if req.MessageID != "" {
@@ -190,16 +206,35 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 			docs = append(docs, store.AIDoc{ID: open.ID, Subject: open.Subject, FromName: open.FromName,
 				FromAddress: open.FromAddress, Date: open.SortDate, Text: text})
 		}
+		seen := map[string]bool{}
+		for _, d := range docs {
+			seen[d.ID] = true
+		}
+		add := func(found []store.AIDoc, max int) {
+			for _, d := range found {
+				if len(docs) >= max {
+					return
+				}
+				if !seen[d.ID] {
+					seen[d.ID] = true
+					docs = append(docs, d)
+				}
+			}
+		}
+		limit := len(docs) + askDocs
+		// Messages close in meaning first, leaving room for exact keyword matches.
+		if qvec != nil {
+			near, err := tx.SemanticSearch(p.User.ID, embedModel, qvec, askDocs, askDocChars)
+			if err != nil {
+				return err
+			}
+			add(near, limit-askDocs/4)
+		}
 		found, err := tx.SearchForAI(p.User.ID, questionWords(q), askDocs, askDocChars)
 		if err != nil {
 			return err
 		}
-		for _, d := range found {
-			if len(docs) > 0 && d.ID == docs[0].ID && req.MessageID != "" {
-				continue
-			}
-			docs = append(docs, d)
-		}
+		add(found, limit)
 		return nil
 	})
 	if err != nil {
@@ -228,7 +263,8 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"answer": answer, "model": model, "sources": docs})
+	writeJSON(w, http.StatusOK, map[string]any{"answer": answer, "model": model, "sources": docs,
+		"search": searchMode, "search_note": searchNote})
 	return nil
 }
 
@@ -305,5 +341,27 @@ func (s *Server) aiDraft(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"body": out, "model": model})
+	return nil
+}
+
+// aiIndexStatus reports the semantic search index for System settings.
+func (s *Server) aiIndexStatus(w http.ResponseWriter, r *http.Request) error {
+	cfg, err := s.embed.Config(r.Context())
+	if err != nil {
+		return err
+	}
+	out := map[string]any{"vectors_available": s.embed.Available(), "model": cfg.Model, "dims": cfg.Dims,
+		"error": s.embed.LastError()}
+	if s.embed.Available() {
+		var done, total int
+		if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) (err error) {
+			done, total, err = tx.EmbeddingStats(cfg.Model, cfg.Dims)
+			return err
+		}); err != nil {
+			return err
+		}
+		out["embedded"], out["total"] = done, total
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }

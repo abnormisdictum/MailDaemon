@@ -127,6 +127,47 @@ func (c Client) Chat(ctx context.Context, model string, messages []Message) (str
 	return StripThinking(r.Choices[0].Message.Content), nil
 }
 
+// Embed returns one embedding per input. dims is the dimension count the
+// administrator configured; it is passed to the server (for models that can
+// shorten their output) and the result is checked against it.
+func (c Client) Embed(ctx context.Context, model string, dims int, inputs []string) ([][]float32, error) {
+	if model == "" {
+		return nil, errors.New("no embedding model is selected")
+	}
+	var r struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	req := map[string]any{"model": model, "input": inputs, "dimensions": dims}
+	if err := c.do(ctx, http.MethodPost, "/v1/embeddings", req, &r); err != nil {
+		return nil, err
+	}
+	if len(r.Data) != len(inputs) {
+		return nil, fmt.Errorf("the AI server returned %d embeddings for %d texts", len(r.Data), len(inputs))
+	}
+	out := make([][]float32, len(inputs))
+	for i, d := range r.Data {
+		idx := d.Index
+		if idx < 0 || idx >= len(out) || out[idx] != nil {
+			idx = i
+		}
+		if len(d.Embedding) != dims {
+			return nil, &DimensionError{Got: len(d.Embedding), Want: dims}
+		}
+		out[idx] = d.Embedding
+	}
+	return out, nil
+}
+
+// DimensionError means the model's vectors do not have the configured size.
+type DimensionError struct{ Got, Want int }
+
+func (e *DimensionError) Error() string {
+	return fmt.Sprintf("The embedding model returns %d dimensions, but Embedding dimensions is set to %d. Set it to %d or choose another model.", e.Got, e.Want, e.Got)
+}
+
 // StripThinking removes a <think>…</think> block that reasoning models put
 // before their answer.
 func StripThinking(s string) string {

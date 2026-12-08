@@ -20,8 +20,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     services:
-      postgres: # integration tests; the test creates its own database and role
-        image: postgres:18-alpine
+      postgres: # integration tests; the tests create their own databases and role
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]

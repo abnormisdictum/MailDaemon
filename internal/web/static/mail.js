@@ -359,6 +359,9 @@ export async function mailView(main) {
           e.sources.length ? h("div", { class: "ai-sources" }, h("span", { class: "muted small" }, "Sources: "),
             e.sources.map((d, i) => h("button", { type: "button", class: "small", title: `${d.from_name || d.from_address}, ${fmtDateTime(d.date)}`,
               onclick: () => { close(); openMessage(d.id); } }, `[${i + 1}] ${d.subject || "(no subject)"}`))) : null,
+          h("p", { class: "muted small" }, e.search === "semantic"
+            ? "Messages found by meaning (semantic search) and by keywords." : "Messages found by keywords."),
+          e.search_note ? h("p", { class: "small warn-text" }, e.search_note) : null,
           aiNote(e.model)])));
 
       const form = h("form", null, history, formError(),
@@ -381,7 +384,7 @@ export async function mailView(main) {
         question.value = "";
         try {
           const r = await api("POST", "/ai/ask", { question: q, model: v.model, message_id: v.use_open && st.open ? st.open.id : "" });
-          Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources, model: r.model });
+          Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources, model: r.model, search: r.search, search_note: r.search_note });
         } catch (err) {
           Object.assign(entry, { pending: false, error: err.message });
         }

@@ -78,6 +78,13 @@ var Registry = []Def{
 		Help: "Used for the assistant, summaries and reply drafts. Press Test connection to list the server's models. Users can pick another model in the assistant.",
 		Type: String, Max: 200},
 
+	{Key: "ai.embedding_model", Scope: Platform, Group: "AI", Label: "Embedding model",
+		Help: "Used for semantic search, so Ask AI finds messages by meaning, not only by matching words. For example all-MiniLM-L6-v2, which produces 384 dimensions. Leave empty to search by words only. Changing it re-indexes all mail in the background.",
+		Type: String, Max: 200},
+	{Key: "ai.embedding_dimensions", Scope: Platform, Group: "AI", Label: "Embedding dimensions",
+		Help: "How many numbers (dimensions) the embedding model produces per text, such as 384, 768 or 1024. It must match the model; Test connection reports the model's actual size. Models that support shortening their output return this many. Changing it re-indexes all mail in the background.",
+		Type: Int, Default: 384, Min: 16, Max: 2000},
+
 	{Key: "ai.enabled", Scope: Tenant, Group: "AI", Label: "Allow the AI assistant",
 		Help: "Lets this organization's users ask questions about their mail, summarize messages and draft replies with AI. Their mail text is then sent to the platform's AI server. Off by default.",
 		Type: Bool, Default: false},

@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -18,6 +19,17 @@ func TestClient(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/models":
 			w.Write([]byte(`{"data":[{"id":"qwen3"},{"id":"llama-3.1-8b"}]}`))
+		case "/v1/embeddings":
+			var req struct {
+				Input      []string `json:"input"`
+				Dimensions int      `json:"dimensions"`
+			}
+			json.NewDecoder(r.Body).Decode(&req)
+			var data []map[string]any
+			for i := range req.Input {
+				data = append(data, map[string]any{"index": i, "embedding": make([]float32, 384)})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"data": data})
 		case "/v1/chat/completions":
 			var req struct {
 				Model    string    `json:"model"`
@@ -44,6 +56,14 @@ func TestClient(t *testing.T) {
 	}
 	if _, err := (Client{}).Models(context.Background()); err != ErrNotConfigured {
 		t.Fatalf("want ErrNotConfigured, got %v", err)
+	}
+	vecs, err := c.Embed(context.Background(), "minilm", 384, []string{"a", "b"})
+	if err != nil || len(vecs) != 2 || len(vecs[1]) != 384 {
+		t.Fatalf("embed %v %v", len(vecs), err)
+	}
+	var dimErr *DimensionError
+	if _, err := c.Embed(context.Background(), "minilm", 768, []string{"a"}); !errors.As(err, &dimErr) || dimErr.Got != 384 {
+		t.Fatalf("want dimension error, got %v", err)
 	}
 	if _, err := c.Chat(context.Background(), "", nil); err == nil {
 		t.Fatal("empty model must fail")

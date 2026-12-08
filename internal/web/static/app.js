@@ -600,19 +600,37 @@ async function settingsForm(main, path, { onSaved } = {}) {
 
 function localAITest(form) {
   const result = h("p", { class: "result", role: "status" });
+  const embedResult = h("p", { class: "result", role: "status" });
+  const indexStatus = h("p", { class: "muted small", role: "status" });
   const models = h("datalist", { id: "ai-models" });
+  const el = (n) => form.elements[n];
   const run = async (quiet) => {
-    const url = form.elements["ai.localai_url"].value;
-    const key = form.elements["ai.localai_api_key"].value;
+    const url = el("ai.localai_url").value;
     if (!url) { if (!quiet) { result.className = "result bad"; result.textContent = "Enter the LocalAI URL first."; } return; }
     btn.disabled = true;
     result.className = "result muted";
     result.textContent = quiet ? "Loading the server's models…" : "Testing…";
+    embedResult.textContent = "";
     try {
-      const r = await api("POST", "/platform/settings/test-localai", { url, api_key: key || undefined });
+      const r = await api("POST", "/platform/settings/test-localai", {
+        url, api_key: el("ai.localai_api_key").value || undefined,
+        embedding_model: quiet ? "" : el("ai.embedding_model").value,
+        embedding_dimensions: Number(el("ai.embedding_dimensions").value) || 0,
+      });
       result.className = "result " + (r.ok ? "ok" : "bad");
-      result.textContent = r.detail + (r.models.length ? " Choose one under Default model." : "");
+      result.textContent = r.detail + (r.models.length ? " Choose the models from the suggestions in the fields above." : "");
       models.replaceChildren(...r.models.map((m) => h("option", { value: m })));
+      if (r.embedding_detail) {
+        embedResult.className = "result " + (r.embedding_ok ? "ok" : "bad");
+        embedResult.replaceChildren(r.embedding_detail);
+        if (r.embedding_dims) {
+          embedResult.append(" ", h("button", { type: "button", class: "small", onclick: () => {
+            el("ai.embedding_dimensions").value = r.embedding_dims;
+            embedResult.className = "result muted";
+            embedResult.textContent = `Set to ${r.embedding_dims}. Save settings to apply.`;
+          } }, `Use ${r.embedding_dims}`));
+        }
+      }
     } catch (err) {
       result.className = "result bad";
       result.textContent = err.message;
@@ -621,17 +639,37 @@ function localAITest(form) {
     }
   };
   const btn = h("button", { type: "button", onclick: () => run(false) }, "Test connection");
-  // Offer the server's models as suggestions for the default-model field.
+
+  const fmt = (n) => n.toLocaleString();
+  const refreshIndex = async () => {
+    if (!indexStatus.isConnected) return;
+    try {
+      const s = await api("GET", "/platform/ai/index");
+      let text;
+      if (!s.vectors_available) text = "Semantic search is off: the database has no pgvector extension. Run the database with the pgvector/pgvector image.";
+      else if (!s.model) text = "Semantic search is off. Enter an embedding model to turn it on; until then Ask AI finds messages by keywords.";
+      else if (s.total === 0) text = `Semantic search index (${s.model}, ${s.dims} dimensions): no mail yet in organizations that allow AI.`;
+      else text = `Semantic search index (${s.model}, ${s.dims} dimensions): ${fmt(s.embedded)} of ${fmt(s.total)} messages indexed` +
+        (s.embedded < s.total ? ", continuing in the background." : ".");
+      indexStatus.replaceChildren(text, s.error ? h("span", { class: "bad-text" }, ` Last error: ${s.error}`) : "");
+    } catch { /* shown next time */ }
+    setTimeout(refreshIndex, 10000);
+  };
+
   setTimeout(() => {
-    const modelInput = form.elements["ai.chat_model"];
-    if (modelInput) {
-      modelInput.setAttribute("list", "ai-models");
-      modelInput.setAttribute("placeholder", "Press Test connection to list models");
+    for (const name of ["ai.chat_model", "ai.embedding_model"]) {
+      const input = el(name);
+      if (input) {
+        input.setAttribute("list", "ai-models");
+        input.setAttribute("placeholder", "Press Test connection to list models");
+      }
     }
-    if (form.elements["ai.localai_url"].value) run(true);
+    if (el("ai.localai_url").value) run(true);
+    refreshIndex();
   }, 0);
   return h("div", null, models, h("div", { class: "toolbar" }, btn,
-    h("span", { class: "muted small" }, "Uses the values in this form, saved or not.")), result);
+    h("span", { class: "muted small" }, "Checks the server and, if set, the embedding model, with the values in this form, saved or not.")),
+    result, embedResult, indexStatus);
 }
 
 async function systemSettingsView(main) {

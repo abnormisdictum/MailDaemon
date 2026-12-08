@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/auth"
+	"github.com/abnormisdictum/maildaemon/internal/embedder"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -27,6 +28,7 @@ type Server struct {
 	limiter   *auth.Limiter
 	aiLimiter *auth.Limiter
 	sync      *mailsync.Worker
+	embed     *embedder.Embedder
 	flowOnce  sync.Once
 	flows     *flowStore
 
@@ -35,9 +37,9 @@ type Server struct {
 }
 
 // New creates the API server. web serves the embedded UI.
-func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, version string, web http.Handler) *Server {
+func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, emb *embedder.Embedder, version string, web http.Handler) *Server {
 	return &Server{
-		log: log, store: st, settings: set, version: version, web: web, sync: worker,
+		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
 		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
 	}
 }
@@ -164,6 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/platform/settings", s.authed(platformAdmin, s.putPlatformSettings))
 	mux.HandleFunc("POST /api/v1/platform/settings/test-localai", s.authed(platformAdmin, s.testLocalAI))
 	mux.HandleFunc("GET /api/v1/platform/audit", s.authed(platformAdmin, s.platformAudit))
+	mux.HandleFunc("GET /api/v1/platform/ai/index", s.authed(platformAdmin, s.aiIndexStatus))
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeProblem(w, &problem{Status: http.StatusNotFound, Title: "Not found", Detail: "No such API endpoint."})
