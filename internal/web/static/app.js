@@ -3,7 +3,9 @@ import {
   h, api, ApiError, setAuthErrorHandler, toast, field, bindForm, formError, passwordsMatch,
   openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme,
 } from "./lib.js";
-import { mailView } from "./mail.js";
+import { mailView } from "./mail/index.js";
+import { aiSettingsCard } from "./mail/ai.js";
+import { icon, popover } from "./ui.js";
 import { securityCard, mfaLoginStep, passkeySignIn } from "./security.js";
 
 // me is the effective user: for a platform administrator working in an
@@ -20,22 +22,22 @@ const ROLE_LABEL = {
 
 // Every page is one click away in the top bar; every action is one more click.
 const PLATFORM_ROUTES = [
-  { path: "/organizations", title: "Organizations", view: organizationsView },
-  { path: "/system", title: "System settings", view: systemSettingsView },
-  { path: "/system/activity", title: "System activity", view: (main) => activityView(main, true) },
+  { path: "/organizations", title: "Organizations", icon: "domain", view: organizationsView },
+  { path: "/system", title: "System settings", icon: "tune", view: systemSettingsView },
+  { path: "/system/activity", title: "System activity", icon: "history", view: (main) => activityView(main, true) },
 ];
 const ORG_ROUTES = {
   tenant_admin: [
-    { path: "/mail", title: "Mail", view: mailView },
-    { path: "/users", title: "Users", view: usersView },
-    { path: "/settings", title: "Settings", view: tenantSettingsView },
-    { path: "/activity", title: "Activity", view: (main) => activityView(main, false) },
+    { path: "/mail", title: "Mail", icon: "email-outline", view: mailView },
+    { path: "/users", title: "Users", icon: "account-multiple-outline", view: usersView },
+    { path: "/settings", title: "Settings", icon: "cog-outline", view: tenantSettingsView },
+    { path: "/activity", title: "Activity", icon: "history", view: (main) => activityView(main, false) },
   ],
   user: [
-    { path: "/mail", title: "Mail", view: mailView },
+    { path: "/mail", title: "Mail", icon: "email-outline", view: mailView },
   ],
 };
-const ACCOUNT_ROUTE = { path: "/account", title: "Account", view: accountView };
+const ACCOUNT_ROUTE = { path: "/account", title: "Account", icon: "account-cog-outline", view: accountView };
 
 // routesFor lists the pages of the organization the user works in, then, for
 // platform administrators, the system pages.
@@ -139,37 +141,62 @@ function render() {
 
 // ---- layout ----
 
-const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
-const THEME_ICON = { system: "Auto", light: "Light", dark: "Dark" };
+const THEMES = [["system", "Auto", "theme-light-dark"], ["light", "Light", "weather-sunny"], ["dark", "Dark", "weather-night"]];
 
-function themeButton() {
-  const btn = h("button", { class: "ghost small theme-btn", type: "button" });
-  const update = () => {
-    const t = getTheme();
-    btn.textContent = THEME_ICON[t];
-    btn.title = `Theme: ${t}. Click for ${THEME_NEXT[t]}.`;
-    btn.setAttribute("aria-label", btn.title);
-  };
-  btn.addEventListener("click", () => { setTheme(THEME_NEXT[getTheme()]); update(); });
-  update();
-  return btn;
+const hasMail = () => routesFor().some((r) => r.path === "/mail");
+
+// userMenu is the popover of the user button: who is signed in, where they
+// work, links to their settings, the theme and signing out.
+function userMenu(anchor) {
+  const me = state.me;
+  popover(anchor, (close) => {
+    const link = (ic, label, path, hash) => h("button", { type: "button", class: "menu-item", onclick: () => {
+      close();
+      navigate(path);
+      if (hash) setTimeout(() => document.getElementById(hash)?.scrollIntoView({ behavior: "smooth" }), 300);
+    } }, icon(ic), h("span", { class: "menu-label" }, label));
+    const themes = h("div", { class: "segmented", role: "group", "aria-label": "Theme" });
+    const drawThemes = () => themes.replaceChildren(...THEMES.map(([v, label, ic]) => h("button", {
+      type: "button", class: "small" + (getTheme() === v ? " active" : ""), "aria-pressed": String(getTheme() === v), title: `Theme: ${label}`,
+      onclick: () => { setTheme(v); drawThemes(); },
+    }, icon(ic, { size: 18 }), label)));
+    drawThemes();
+    const role = state.platform
+      ? `Platform administrator${me.tenant_name ? `, ${roleWord(me.role)} in ${me.tenant_name}` : ""}`
+      : `${ROLE_LABEL[me.role]}${me.tenant_name ? ` in ${me.tenant_name}` : ""}`;
+    return h("div", { class: "user-pop" },
+      h("div", { class: "user-card" }, icon("account-circle", { size: 40 }),
+        h("div", { class: "user-card-text" }, h("div", { class: "cell-main" }, me.name), h("div", { class: "cell-sub" }, me.email),
+          h("div", { class: "cell-sub" }, role))),
+      h("div", { class: "menu-sep" }),
+      link("account-cog-outline", "Account settings", "/account"),
+      link("shield-lock-outline", "Security and two-factor sign-in", "/account", "security"),
+      hasMail() ? link("creation", "AI settings", "/account", "ai") : null,
+      link("history", "Signed-in devices", "/account", "sessions"),
+      h("div", { class: "menu-sep" }),
+      h("div", { class: "menu-heading" }, "Theme"), themes,
+      h("div", { class: "menu-sep" }),
+      h("button", { type: "button", class: "menu-item", onclick: () => { close(); signOut(); } },
+        icon("logout"), h("span", { class: "menu-label" }, "Sign out")));
+  }, { align: "end", label: "Your account", cls: "user-menu" });
 }
 
 function topbar(routes, active) {
   const link = (r, i) => [
     i > 0 && r.org !== routes[i - 1].org ? h("span", { class: "nav-sep", "aria-hidden": "true" }) : null,
-    h("a", { href: r.path, "aria-current": r === active ? "page" : null }, r.title)];
+    h("a", { href: r.path, title: r.title, "aria-current": r === active ? "page" : null },
+      icon(r.icon, { size: 20 }), h("span", { class: "nav-label" }, r.title))];
   return h("header", { class: "topbar" + (routes.length > 5 ? " crowded" : "") },
     h("div", { class: "topbar-inner" },
       h("a", { href: routes[0]?.path || "/account", class: "brand" },
-        h("img", { src: "/favicon.svg", alt: "" }), state.boot.instance_name),
+        h("img", { src: "/favicon.svg", alt: "" }), h("span", { class: "brand-name" }, state.boot.instance_name)),
       contextSwitcher(),
       h("nav", { class: "nav", "aria-label": "Main" }, routes.map(link)),
       h("div", { class: "topbar-actions" },
-        themeButton(),
-        h("a", { href: "/account", class: "user-link", title: "Your account",
-          "aria-current": active === ACCOUNT_ROUTE ? "page" : null }, state.me.name),
-        h("button", { class: "small", type: "button", onclick: signOut }, "Sign out"))));
+        h("button", { type: "button", class: "ghost user-btn", "aria-haspopup": "dialog",
+          title: `${state.me.name}: account, settings and sign out`, "aria-label": `${state.me.name}: account menu`,
+          onclick: (e) => userMenu(e.currentTarget) },
+        icon("account-circle", { size: 26 }), h("span", { class: "user-name" }, state.me.name), icon("chevron-down", { size: 16 })))));
 }
 
 const roleWord = (role) => (role === "tenant_admin" ? "administrator" : "member");
@@ -393,7 +420,8 @@ async function accountView(main) {
   bindForm(profile, async (v) => {
     const r = await api("PATCH", "/me", { name: v.name });
     state.me.name = r.user.name;
-    document.querySelector(".user-link").textContent = r.user.name;
+    const nameEl = document.querySelector(".user-name");
+    if (nameEl) nameEl.textContent = r.user.name;
     toast("Profile saved.");
   });
 
@@ -403,15 +431,18 @@ async function accountView(main) {
   themeSelect.querySelector("select").addEventListener("change", (e) => { setTheme(e.target.value); render(); });
 
   const sessions = h("div", null, h("p", { class: "muted" }, "Loading…"));
+  const ai = hasMail() ? h("section", { class: "card", id: "ai" }, h("h2", null, "AI"), h("p", { class: "muted" }, "Loading…")) : null;
+  if (ai) aiSettingsCard().then((card) => ai.replaceWith(card)).catch((err) => ai.append(h("p", { class: "result bad" }, err.message)));
 
   main.append(
     h("section", { class: "card" }, h("h2", null, "Profile"), h("p", { class: "muted" }, "How you appear to others."), profile),
     h("section", { class: "card" }, h("h2", null, "Password"),
       h("p", { class: "muted" }, "Changing your password signs you out on all other devices."),
       passwordForm({ submitLabel: "Change password", onDone: async () => { toast("Password changed. Other devices were signed out."); await loadSessions(); } })),
-    securityCard(),
+    Object.assign(securityCard(), { id: "security" }),
     h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
-    h("section", { class: "card" }, h("h2", null, "Signed-in devices"),
+    ai,
+    h("section", { class: "card", id: "sessions" }, h("h2", null, "Signed-in devices"),
       h("p", { class: "muted" }, "Sign out any device you do not recognize."), sessions));
 
   async function loadSessions() {
@@ -438,6 +469,7 @@ async function accountView(main) {
         } }, `Sign out all other devices (${others.length})`)) : "");
   }
   await loadSessions();
+  if (location.hash) setTimeout(() => document.getElementById(location.hash.slice(1))?.scrollIntoView(), 300);
 }
 
 // ---- users (organization admins) ----
@@ -514,7 +546,7 @@ async function usersView(main) {
           const updated = await api("PATCH", `/admin/users/${u.id}`,
             { name: v.name, role: v.role ?? u.role, disabled: v.disabled ?? u.disabled });
           users = users.map((x) => (x.id === u.id ? updated : x));
-          if (self) { state.me.name = updated.name; document.querySelector(".user-link").textContent = updated.name; }
+          if (self) { state.me.name = updated.name; const n = document.querySelector(".user-name"); if (n) n.textContent = updated.name; }
           toast("Changes saved.");
         }
         users.sort((a, b) => a.name.localeCompare(b.name));

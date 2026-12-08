@@ -22,6 +22,12 @@ func (e *ErrFolder) Error() string { return e.Msg }
 
 func folderErr(format string, a ...any) error { return &ErrFolder{fmt.Sprintf(format, a...)} }
 
+// ErrServer is a mail server that cannot be reached or signed in to; its
+// text is for the user.
+type ErrServer struct{ Msg string }
+
+func (e *ErrServer) Error() string { return e.Msg }
+
 // session opens an authenticated IMAP session for a folder change.
 func (w *Worker) session(ctx context.Context, a *store.MailAccount) (*mailclient.IMAP, error) {
 	if a.InProtocol != "imap" {
@@ -33,15 +39,15 @@ func (w *Worker) session(ctx context.Context, a *store.MailAccount) (*mailclient
 	}
 	in, _, err := w.Endpoints(ctx, a)
 	if err != nil {
-		return nil, err
+		return nil, &ErrServer{"Cannot sign in to the mail server: " + err.Error()}
 	}
 	c, err := mailclient.DialIMAP(ctx, d, in, 0)
 	if err != nil {
-		return nil, fmt.Errorf("cannot reach the mail server: %w", err)
+		return nil, &ErrServer{"Cannot reach the mail server: " + err.Error()}
 	}
 	if err := c.Authenticate(in); err != nil {
 		c.Close()
-		return nil, fmt.Errorf("the mail server refused the sign-in: %w", err)
+		return nil, &ErrServer{"The mail server refused the sign-in: " + err.Error()}
 	}
 	return c, nil
 }

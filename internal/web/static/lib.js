@@ -11,6 +11,7 @@ export function h(tag, props, ...children) {
     else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
     else if (k === "value") el.value = v;
     else if (k === "checked") el.checked = !!v;
+    else if (k === "style") Object.assign(el.style, v); // an object: style attributes are blocked by the CSP
     else el.setAttribute(k, v === true ? "" : v);
   }
   for (const c of children.flat(Infinity)) {
@@ -210,7 +211,7 @@ export function bindForm(form, handler) {
     e.preventDefault();
     clearErrors(form);
     const btn = form.querySelector('button[type="submit"]');
-    const label = btn && btn.textContent;
+    const label = btn && [...btn.childNodes];
     if (btn) { btn.disabled = true; btn.textContent = btn.dataset.busy || "Saving…"; }
     try {
       await handler(values(form));
@@ -218,7 +219,7 @@ export function bindForm(form, handler) {
       if (err instanceof ApiError) showError(form, err);
       else { console.error(err); showError(form, new ApiError({ detail: "Unexpected error. See the browser console." })); }
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = label; }
+      if (btn) { btn.disabled = false; btn.replaceChildren(...label); }
     }
   });
   return form;

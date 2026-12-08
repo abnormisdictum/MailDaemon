@@ -32,8 +32,9 @@ func Handler() http.Handler {
 			serveIndex(w, r, root)
 			return
 		}
-		if f, err := root.Open(name); err == nil {
-			f.Close()
+		// Directories are never listed: a path such as /mail is an app
+		// route, even though the scripts of the mail view live in mail/.
+		if fi, err := fs.Stat(root, name); err == nil && !fi.IsDir() {
 			files.ServeHTTP(w, r)
 			return
 		}

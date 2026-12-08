@@ -15,6 +15,10 @@ func folderProblem(err error) error {
 	if errors.As(err, &fe) {
 		return badRequest("name", fe.Msg)
 	}
+	var se *mailsync.ErrServer
+	if errors.As(err, &se) {
+		return &problem{Status: http.StatusBadGateway, Title: "Mail server unavailable", Detail: se.Msg}
+	}
 	if isBadUUID(err) {
 		return notFound()
 	}

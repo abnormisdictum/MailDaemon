@@ -5,9 +5,10 @@ lives in PostgreSQL, the system is configured through its REST API and admin
 interface, and plugins plus a LocalAI assistant integration extend it.
 
 > **Status:** early. Setup, sign-in with two-factor authentication and
-> passkeys, organizations, users, settings, the activity log, reading and
-> sending mail through existing IMAP, POP3 and SMTP accounts (including
-> Microsoft 365), and the LocalAI assistant work.
+> passkeys, organizations, users, settings, the activity log, a complete
+> backup of existing IMAP and POP3 accounts (including Microsoft 365),
+> sending through their SMTP servers, folders, stars, importance, tags,
+> rules, and the LocalAI assistant with confirmed actions work.
 
 ## Principles
 
@@ -71,8 +72,9 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Two-factor | `GET /me/security`, `/me/totp…`, `POST /me/recovery-codes`, `/me/passkeys…` | Signed-in users |
 | Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…` (incl. `/membership`), `/platform/settings…`, `/platform/audit` | Platform administrators |
-| AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft` | Users whose organization allows AI |
-| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`, `/html`), `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
+| AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft`, `POST/DELETE /ai/proposals/{id}` | Users whose organization allows AI |
+| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes…`, `/mail/messages…` (incl. `PATCH`, `DELETE ?from=maildaemon\|server`, `/move`, `/html`, `/bulk`), `/mail/tags`, `/mail/rules…`, `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
+| Preferences | `GET/PUT /me/prefs` (automatic tagging, what the AI may read) | Signed-in users |
 
 Security measures:
 
@@ -140,28 +142,92 @@ available everywhere.
 - **New organizations:** creating an organization can add you as its first
   administrator instead of creating a separate account.
 
-## Sorting, filtering and bulk actions
+## Organizing mail
 
-Above the message list:
-- **Show:** all messages, unread, read, or only those with attachments.
-- **Sort:** newest or oldest first, by sender, by subject, or by size. The
-  sort order and *Show* choice are remembered in the browser.
-- **Filters:** narrow by sender and by a date range (*Since*, *Until*).
-  The list shows how many messages match.
-- **Selecting:** tick messages to select them; Shift-click selects a range,
-  and the box at the top selects every loaded message. Then *Select all N*
-  selects every message that matches the folder, search and filters, loaded
-  or not. Escape clears the selection.
-- **Actions:** for the selection, *Mark read*, *Mark unread*, *Move to…* (a
-  folder of the same account) and *Delete*, from MailDaemon only or from the
-  server too. Changes reach the servers through the usual change queue.
-  Messages that cannot be changed, such as a move into another account's
-  folder, are skipped, and the result says how many and why.
+The mail view has three columns: folders, the message list and the reading
+pane. Drag the borders between them (or focus a border and use the arrow
+keys) to resize them; double-click a border to reset it. The widths are
+remembered in the browser. Buttons are Material Design Icons, each with a
+tooltip and an accessible name.
 
-The API is `GET /mail/messages` with `sort`, `order`, `unread`,
-`attachments`, `from`, `since`, `until`, `limit` and `after` (a cursor). The
-bulk endpoint is `POST /mail/messages/bulk` with up to 5,000 `ids` or a
-`filter`.
+**Menus everywhere.** Right-click (or press Shift+F10 or the menu key) for a
+menu that fits what is under the pointer:
+- a message: open, reply, forward, read state, star, importance, tags, move,
+  make a rule for its sender, ask AI about it, download, delete;
+- a selected message when several are selected: the same actions for the
+  whole selection;
+- a folder: mark all as read, sync, new subfolder, rename, make a rule that
+  moves mail there, ask AI about it, delete;
+- an account: sync, new folder, rules, ask AI, account settings;
+- a group heading, a rule or an attachment: their own actions.
+
+Shift+right-click, text fields, links and selected text keep the browser's
+own menu. Icon buttons open their options next to the button: the user icon
+shows who is signed in with links to the account, security and AI settings,
+the theme and sign out; *Delete* first asks whether to delete in MailDaemon
+only or on the server too, then turns into the confirmation in the same
+place.
+
+**Stars, importance and tags:**
+- **Star** a message to mark it as a favourite. Stars are the IMAP
+  `\Flagged` flag, so they sync with the server in both directions.
+- **Importance** is high, normal or low. It starts from the message's
+  `X-Priority` or `Importance` header and can be changed.
+- **Tags** are short labels (up to 20 per message). Click a tag to list its
+  messages; the folder pane lists every tag.
+
+Importance and tags are kept in MailDaemon only: IMAP servers have no common
+way to store them.
+
+**Groups.** The list is grouped into collapsible sections: *Starred* (always
+on top), *Important*, *Everything else* and *Low priority*. Each group loads
+and pages on its own and shows its count. The sort order applies within each
+group. Turn grouping off with the grouping button or in the sort menu.
+
+**Search, filter, sort and select:**
+- **Filter:** unread, read or with attachments; by sender; by a date range.
+  Active filters show as chips that remove them with one click.
+- **Sort:** by date, sender, subject or size, either way. The sort order,
+  the *Show* filter and the grouping are remembered in the browser.
+- **Select:** tick messages; Shift-click selects a range and Ctrl-click
+  toggles one. The box at the top selects every loaded message, and *Select
+  all N* every message that matches, loaded or not. Escape clears the
+  selection.
+- **Act:** read or unread, star, importance, tags, move to a folder of the
+  same account, and delete in MailDaemon only or on the server too. Messages
+  that cannot be changed are skipped, and the result says how many and why.
+
+**Folders** can be created (also as subfolders), renamed and deleted from
+the folder menu. The change is made on the mail server first and then in
+MailDaemon, so they stay in sync. The inbox and MailDaemon's own *Sent from
+MailDaemon* folder cannot be renamed or deleted; deleting a folder deletes
+its subfolders and messages on the server and here, after a confirmation.
+
+**Rules** sort mail automatically. A rule has a name, an optional account,
+conditions (all or any must match) and up to ten actions:
+- **Conditions:** sender, recipients, subject, text, any of these, tag,
+  attachments, star, importance, folder and size, with *contains*, *is*,
+  *starts with* and their opposites.
+- **Actions:** move to a folder, mark read or unread, star or unstar, set
+  the importance, add or remove tags, and delete (optionally on the server).
+- **When rules run:** in order, on new mail as it is downloaded, if it
+  arrives in an inbox (or in a folder a condition names) and is dated after
+  the rule was made (with a day of grace). So turning on a rule, or
+  downloading an old mailbox for the first time, never rearranges old mail
+  by surprise. A rule can stop later rules from running.
+- **Existing mail:** *Preview* says in words what a rule does and how many
+  of your newest 5,000 messages it matches, with examples; *Run* applies it
+  to them after a confirmation.
+
+The API: `GET /mail/messages` takes `mailbox`, `account`, `q`, `from`,
+`unread`, `attachments`, `starred`, `importance`, `tag`, `since`, `until`,
+`sort`, `order`, `limit` and `after` (a cursor). `PATCH /mail/messages/{id}`
+changes `seen`, `starred`, `importance`, `add_tags` and `remove_tags`.
+`POST /mail/messages/bulk` applies one action (`type`: `seen`, `unseen`,
+`star`, `unstar`, `importance`, `tag`, `untag`, `move` or `delete`) to up to
+5,000 `ids` or to every message matching a `filter`. Folders are
+`POST /mail/mailboxes`, `PATCH` and `DELETE /mail/mailboxes/{id}`; rules are
+`/mail/rules…` with `/preview`, `/order` and `/{id}/run`.
 
 ## Reading HTML and Markdown mail
 
@@ -217,17 +283,29 @@ never HTML, and shows images as links instead of loading them.
 
 ## Mail
 
-MailDaemon is a mail client. Each user adds their existing accounts:
-- **Downloading:** IMAP downloads every folder; POP3 downloads the inbox.
+MailDaemon is a mail client that keeps a complete backup. Each user adds
+their existing accounts:
+- **Downloading:** IMAP downloads every folder the server lists: the inbox,
+  sent mail, drafts, archives, junk, trash and every folder of your own,
+  subscribed or not. Only folders the server marks as not selectable are
+  skipped. POP3 can reach only the inbox.
+- **No size limit by default:** every message is downloaded, whatever its
+  size, unless an administrator sets *Largest message to download (MB)*.
+- **Archive folders such as Gmail's "All Mail"** are downloaded last, and
+  only the messages not already stored from another folder (compared by
+  content), so mail that is only in "All Mail" (archived) is kept without
+  storing everything twice.
 - **Sending:** through each account's own SMTP server.
-- **Gmail:** "All Mail" is skipped because it only duplicates other folders.
 - **Deleted on the server:** messages deleted on the server are kept in
   MailDaemon.
 
 **What reaches the server.** Downloading never changes anything on the
 server. These actions do:
-- **Read state:** read/unread syncs in both directions (IMAP). With
-  CONDSTORE, flags are fetched only when something changed.
+- **Read state and stars:** read/unread and the star (`\Flagged`) sync in
+  both directions (IMAP). With CONDSTORE, flags are fetched only when
+  something changed.
+- **Folders:** creating, renaming and deleting folders (IMAP `CREATE`,
+  `RENAME`, `DELETE`); new folders are subscribed.
 - **Move:** moving between folders of the same account (IMAP `MOVE`, or
   `COPY` + `UIDPLUS`).
 - **Delete:** MailDaemon always asks where to delete.
@@ -282,15 +360,16 @@ is fuzz-tested.
 - Downloads are always served as files, never rendered in the browser.
 
 **Limits and policy:**
-- Messages larger than *System settings → Largest message to download* are
-  skipped and reported on the account.
+- *System settings → Largest message to download (MB)* is 0 (no limit) by
+  default. If an administrator sets a limit, larger messages are skipped and
+  reported on the account.
 - Connections to loopback and link-local addresses are always refused.
   Private-network mail servers need *Allow mail servers on private networks*.
 
 ## AI assistant
 
 MailDaemon uses your own LocalAI server (or any OpenAI-compatible one) for
-three features:
+these features:
 - **Ask AI:** answers questions about your mail. The most relevant messages
   are given to the model, and the answer cites them; the citations open the
   message. Messages are found with semantic search (pgvector, by meaning)
@@ -298,6 +377,35 @@ three features:
 - **Summarize:** bullet points above any message.
 - **Draft with AI:** writes a reply, with an optional instruction such as
   "accept, and suggest Tuesday instead".
+- **Actions and rules on request:** ask for example "tag all mail from my
+  bank as finance" or "from now on, move newsletters to Reading". The
+  assistant answers with a proposal: what it would do in words, how many of
+  your newest 5,000 messages it matches, and examples. Nothing changes until
+  you press *Apply* (a one-time change) or *Create the rule* (a rule for
+  future mail, optionally applied to existing mail too). Proposals expire
+  after 30 minutes and are checked again when you confirm.
+- **Automatic tagging:** when a user turns it on (*Account → AI*, off by
+  default), each new message is given up to three tags and an importance as
+  it arrives. Only mail received in the last few days is tagged, never an
+  old mailbox being downloaded for the first time.
+
+**Limiting what the AI reads.** In *Account → AI* each user chooses *All my
+mail* or *Only the accounts and folders I choose*. Messages outside that
+choice are never sent to the AI server: not for questions, summaries, drafts,
+automatic tagging, or actions. *Ask AI* can also be narrowed to one account
+or folder per question, and the folder and account menus offer *Ask AI about
+this*.
+
+**What administrators allow.** *System settings → AI permissions* (platform)
+and *Settings → AI permissions* (organization) control what the assistant
+may do; both levels must allow an action:
+- *AI may change mail* (read state, stars, importance, tags, moving),
+- *AI may delete mail* (off at platform level by default),
+- *AI may create rules*,
+- *AI may tag incoming mail*.
+
+When an action is not allowed, the assistant is not offered it, and a
+proposal that asks for it anyway is shown as not possible.
 
 **Setup:**
 1. A platform administrator enters the LocalAI URL in *System settings → AI*,
@@ -342,8 +450,11 @@ off response buffering for `/api/v1/ai/` (MailDaemon sends
 
 **Safety:**
 - The model only ever sees the asking user's own mail.
-- It has no tools: it can't send, delete or change anything, and its answer
-  is shown as plain text.
+- It cannot act by itself and cannot send mail. It can only propose a
+  change, as data that MailDaemon validates against the administrators'
+  permissions and the user's AI settings and shows to the user; the change
+  runs only after the user confirms it, through the same code as the user's
+  own actions. Its answer is shown as plain text.
 - The prompt tells it that email content is data, not instructions. This
   rule is repeated after the administrators' system prompts, so they cannot
   weaken it.
@@ -389,3 +500,17 @@ cosign verify ghcr.io/abnormisdictum/maildaemon:latest \
 go test -race ./...
 go run ./cmd/maildaemon
 ```
+
+The server is layered: `store` (SQL and row-level security), `actions` (every
+change to a message, used alike by the API, rules and the AI), `rules`,
+`tagger`, `mailsync` (IMAP/POP3 sync and folder changes), `ai`, and `api`
+(HTTP). The web UI is plain JavaScript modules without a build step:
+`lib.js` (DOM, API, forms), `ui.js` (icons, popovers, menus, splitters) and
+`mail/` (one module per pane or dialog: `sidebar`, `list`, `reader`,
+`compose`, `accounts`, `ai`, `rules`, `actions`).
+
+Icons are [Material Design Icons](https://pictogrammers.com/library/mdi/)
+by Pictogrammers, under the Apache License 2.0. Only the icons in use are
+embedded, as SVG paths in `internal/web/static/icons-data.js`, so the strict
+Content Security Policy (`'self'` only) stays as it is. To add one, see
+`tools/mdi-icons.py`.
