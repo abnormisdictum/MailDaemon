@@ -424,6 +424,34 @@ func (c *IMAP) Move(uid int64, target string) (int64, error) {
 	return 0, fmt.Errorf("%w: moving needs the MOVE or UIDPLUS extension", ErrUnsupported)
 }
 
+// Create creates a mailbox (name already in modified UTF-7).
+func (c *IMAP) Create(name string) error {
+	_, err := c.run([]any{"CREATE ", astring(name)}, nil)
+	if err == nil {
+		c.run([]any{"SUBSCRIBE ", astring(name)}, nil) // best effort: other clients then show it too
+	}
+	return err
+}
+
+// Rename renames a mailbox; its subfolders move with it.
+func (c *IMAP) Rename(from, to string) error {
+	_, err := c.run([]any{"RENAME ", astring(from), " ", astring(to)}, nil)
+	if err == nil {
+		c.run([]any{"UNSUBSCRIBE ", astring(from)}, nil)
+		c.run([]any{"SUBSCRIBE ", astring(to)}, nil)
+	}
+	return err
+}
+
+// Delete deletes a mailbox and the messages in it.
+func (c *IMAP) Delete(name string) error {
+	_, err := c.run([]any{"DELETE ", astring(name)}, nil)
+	if err == nil {
+		c.run([]any{"UNSUBSCRIBE ", astring(name)}, nil)
+	}
+	return err
+}
+
 // Append uploads a message to a mailbox and returns its UID when the server
 // reports it (0 otherwise).
 func (c *IMAP) Append(mailbox string, flags string, raw []byte) (int64, error) {

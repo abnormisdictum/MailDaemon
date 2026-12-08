@@ -42,3 +42,35 @@ func DecodeMailboxName(s string) string {
 	}
 	return sb.String()
 }
+
+// EncodeMailboxName encodes a folder name in IMAP's modified UTF-7.
+func EncodeMailboxName(s string) string {
+	var sb strings.Builder
+	var pending []rune
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		u := utf16.Encode(pending)
+		b := make([]byte, 2*len(u))
+		for i, c := range u {
+			b[2*i], b[2*i+1] = byte(c>>8), byte(c)
+		}
+		sb.WriteString("&" + mutf7.EncodeToString(b) + "-")
+		pending = pending[:0]
+	}
+	for _, r := range s {
+		switch {
+		case r == '&':
+			flush()
+			sb.WriteString("&-")
+		case r >= 0x20 && r <= 0x7e:
+			flush()
+			sb.WriteRune(r)
+		default:
+			pending = append(pending, r)
+		}
+	}
+	flush()
+	return sb.String()
+}

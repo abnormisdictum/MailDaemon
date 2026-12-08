@@ -194,7 +194,7 @@ func (t *Tx) RecentEmbeddingFailure(model string, dims, maxChars int) (string, e
 }
 
 // SemanticSearch returns a user's messages closest in meaning to v.
-func (t *Tx) SemanticSearch(userID, model string, v []float32, limit, maxText int) ([]AIDoc, error) {
+func (t *Tx) SemanticSearch(userID, model string, v []float32, limit, maxText int, scope *MailScope) ([]AIDoc, error) {
 	dims := len(v)
 	if dims < 1 || dims > MaxVectorDims {
 		return nil, fmt.Errorf("invalid embedding size %d", dims)
@@ -204,11 +204,16 @@ func (t *Tx) SemanticSearch(userID, model string, v []float32, limit, maxText in
 		return nil, err
 	}
 	n := strconv.Itoa(dims) // matches the partial index for this dimension count
+	args := []any{userID, model, vectorLiteral(v), maxText, limit}
+	where := ""
+	if c := scope.clause("m.", func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }); c != "" {
+		where = " AND " + c
+	}
 	rows, err := t.query(`SELECT m.id, m.subject, m.from_name, m.from_address, m.sort_date, left(m.text_body, $4)
 		FROM message_embeddings e JOIN messages m ON m.id = e.message_id
-		WHERE e.dims = `+n+` AND e.user_id = $1 AND e.model = $2
+		WHERE e.dims = `+n+` AND e.user_id = $1 AND e.model = $2`+where+`
 		ORDER BY e.embedding::vector(`+n+`) <=> $3::vector(`+n+`)
-		LIMIT $5`, userID, model, vectorLiteral(v), maxText, limit)
+		LIMIT $5`, args...)
 	if err != nil {
 		return nil, err
 	}

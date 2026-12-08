@@ -16,13 +16,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/actions"
 	"github.com/abnormisdictum/maildaemon/internal/api"
 	"github.com/abnormisdictum/maildaemon/internal/config"
 	"github.com/abnormisdictum/maildaemon/internal/embedder"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
+	"github.com/abnormisdictum/maildaemon/internal/rules"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
+	"github.com/abnormisdictum/maildaemon/internal/tagger"
 	"github.com/abnormisdictum/maildaemon/internal/web"
 )
 
@@ -95,10 +98,16 @@ func serve() int {
 	set := &settings.Service{Sealer: sealer}
 	emb := embedder.New(log, st, set, vectors)
 	go emb.Run(ctx)
+	tag := tagger.New(log, st, set)
+	go tag.Run(ctx)
 	worker := mailsync.New(log, st, set)
-	worker.OnNewMail = emb.Kick
+	engine := &rules.Engine{Store: st, Log: log, Kick: worker.Kick}
+	worker.OnStored = func(ctx context.Context, a store.MailAccount, ids []string) {
+		engine.Process(ctx, actions.Actor{TenantID: a.TenantID, UserID: a.UserID}, ids)
+	}
+	worker.OnNewMail = func() { emb.Kick(); tag.Kick() }
 	go worker.Run(ctx)
-	apiServer := api.New(log, st, set, worker, emb, version, web.Handler())
+	apiServer := api.New(log, st, set, worker, emb, tag, version, web.Handler())
 	token, err := apiServer.PrepareSetup(ctx)
 	if err != nil {
 		log.Error("setup check failed", "err", err)

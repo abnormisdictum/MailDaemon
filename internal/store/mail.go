@@ -345,11 +345,11 @@ func (t *Tx) StoreMessage(n NewMessage, p *mailparse.Message) (string, error) {
 	}
 	if _, err := t.exec(`INSERT INTO messages (id, tenant_id, user_id, account_id, mailbox_id, remote_uid, pop3_uidl,
 		raw, size, sha256, internal_date, flags, seen, message_id, in_reply_to, refs, subject, from_name, from_address,
-		date, sort_date, snippet, text_body, has_attachments, parse_errors)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+		date, sort_date, snippet, text_body, has_attachments, parse_errors, starred, importance)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
 		id, n.TenantID, n.UserID, n.AccountID, n.MailboxID, n.RemoteUID, n.POP3UIDL, p.Raw, len(p.Raw), sum[:],
 		n.InternalDate, pq.Array(flags), n.Seen, p.MessageID, p.InReplyTo, p.References, p.Subject, fromName, fromAddr,
-		p.Date, sortDate, p.Snippet, p.TextBody, p.HasAttachments, pq.Array(errs)); err != nil {
+		p.Date, sortDate, p.Snippet, p.TextBody, p.HasAttachments, pq.Array(errs), hasFlag(flags, `\Flagged`), p.Importance); err != nil {
 		return "", err
 	}
 
@@ -458,9 +458,13 @@ type MessageSummary struct {
 	HasAttachments bool      `json:"has_attachments"`
 	Seen           bool      `json:"seen"`
 	Size           int       `json:"size"`
+	Starred        bool      `json:"starred"`
+	Importance     int       `json:"importance"` // 1 high, 0 normal, -1 low
+	Tags           []string  `json:"tags"`
 }
 
-const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_address, sort_date, snippet, has_attachments, seen, size`
+const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_address, sort_date, snippet, has_attachments, seen, size,
+	starred, importance, tags`
 
 // ListOptions selects, filters and sorts messages.
 type ListOptions struct {
@@ -471,6 +475,11 @@ type ListOptions struct {
 	Attachments bool   // only messages with attachments
 	Since       *time.Time
 	Until       *time.Time // exclusive
+	AccountID   string
+	Starred     *bool
+	Importance  *int       // exactly this importance
+	Tag         string     // has this tag
+	Scope       *MailScope // limit to these accounts and folders (AI access)
 	Sort        string     // "date" (default), "from", "subject" or "size"
 	Asc         bool
 	After       string // cursor from the previous page: "<sort key>\x00<id>"
@@ -517,6 +526,21 @@ func (o ListOptions) where(userID string) (string, []any) {
 	if o.Until != nil {
 		conds = append(conds, "sort_date < "+arg(*o.Until))
 	}
+	if o.AccountID != "" {
+		conds = append(conds, "account_id = "+arg(o.AccountID)+"::uuid")
+	}
+	if o.Starred != nil {
+		conds = append(conds, "starred = "+arg(*o.Starred))
+	}
+	if o.Importance != nil {
+		conds = append(conds, "importance = "+arg(*o.Importance))
+	}
+	if o.Tag != "" {
+		conds = append(conds, arg(o.Tag)+" = ANY (tags)")
+	}
+	if c := o.Scope.clause("", arg); c != "" {
+		conds = append(conds, c)
+	}
 	return strings.Join(conds, " AND "), args
 }
 
@@ -556,7 +580,7 @@ func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, strin
 	for rows.Next() {
 		var m MessageSummary
 		if err := rows.Scan(&m.ID, &m.AccountID, &m.MailboxID, &m.Subject, &m.FromName, &m.FromAddress,
-			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &last); err != nil {
+			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &m.Starred, &m.Importance, pq.Array(&m.Tags), &last); err != nil {
 			return nil, "", err
 		}
 		list = append(list, m)
@@ -653,7 +677,7 @@ func (t *Tx) MessageByID(id string) (*MessageDetail, error) {
 	err := t.queryRow(`SELECT `+summaryCols+`, message_id, in_reply_to, refs, date, internal_date, received_at,
 		flags, text_body, parse_errors FROM messages WHERE id = $1`, id).Scan(
 		&d.ID, &d.AccountID, &d.MailboxID, &d.Subject, &d.FromName, &d.FromAddress, &d.SortDate, &d.Snippet,
-		&d.HasAttachments, &d.Seen, &d.Size, &d.MessageID, &d.InReplyTo, &d.References, &d.Date, &d.InternalDate,
+		&d.HasAttachments, &d.Seen, &d.Size, &d.Starred, &d.Importance, pq.Array(&d.Tags), &d.MessageID, &d.InReplyTo, &d.References, &d.Date, &d.InternalDate,
 		&d.ReceivedAt, pq.Array(&d.Flags), &d.TextBody, pq.Array(&d.ParseErrors))
 	if err != nil {
 		return nil, mapErr(err)
@@ -774,7 +798,7 @@ func (t *Tx) DeleteMessage(r *MessageRef, tenantID, userID string) error {
 			return err
 		}
 	}
-	if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN ('seen', 'unseen')`, r.ID); err != nil {
+	if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN ('seen', 'unseen', 'flag', 'unflag')`, r.ID); err != nil {
 		return err
 	}
 	return mustAffect(t.exec(`DELETE FROM messages WHERE id = $1`, r.ID))
@@ -800,12 +824,13 @@ func (t *Tx) SetMessageUID(id string, uid int64) error {
 	return err
 }
 
-// ApplyServerSeen updates read state from the server, except for messages
-// with a change of their own still waiting to be applied.
-func (t *Tx) ApplyServerSeen(mailboxID string, uids []int64, seen []bool) error {
-	_, err := t.exec(`UPDATE messages m SET seen = v.seen FROM unnest($2::bigint[], $3::boolean[]) AS v(uid, seen)
-		WHERE m.mailbox_id = $1 AND m.remote_uid = v.uid AND m.seen <> v.seen
-		AND NOT EXISTS (SELECT 1 FROM mail_ops o WHERE o.message_id = m.id)`, mailboxID, pq.Array(uids), pq.Array(seen))
+// ApplyServerFlags updates read state and stars from the server, except for
+// messages with a change of their own still waiting to be applied.
+func (t *Tx) ApplyServerFlags(mailboxID string, uids []int64, seen, flagged []bool) error {
+	_, err := t.exec(`UPDATE messages m SET seen = v.seen, starred = v.flagged
+		FROM unnest($2::bigint[], $3::boolean[], $4::boolean[]) AS v(uid, seen, flagged)
+		WHERE m.mailbox_id = $1 AND m.remote_uid = v.uid AND (m.seen <> v.seen OR m.starred <> v.flagged)
+		AND NOT EXISTS (SELECT 1 FROM mail_ops o WHERE o.message_id = m.id)`, mailboxID, pq.Array(uids), pq.Array(seen), pq.Array(flagged))
 	return err
 }
 
@@ -815,7 +840,7 @@ type MailOp struct {
 	TenantID  string
 	UserID    string
 	AccountID string
-	Kind      string // seen, unseen, delete, move, append
+	Kind      string // seen, unseen, flag, unflag, delete, move, append
 	MessageID string
 	Mailbox   string
 	RemoteUID *int64
@@ -828,8 +853,10 @@ type MailOp struct {
 // QueueOp adds a change. A read-state change replaces any earlier pending
 // read-state change of the same message.
 func (t *Tx) QueueOp(op MailOp) error {
-	if op.Kind == "seen" || op.Kind == "unseen" {
-		if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN ('seen', 'unseen') AND attempts = 0`,
+	// A flag change replaces an earlier, not yet tried change of the same flag.
+	pair := map[string]string{"seen": "'seen', 'unseen'", "unseen": "'seen', 'unseen'", "flag": "'flag', 'unflag'", "unflag": "'flag', 'unflag'"}
+	if kinds, ok := pair[op.Kind]; ok {
+		if _, err := t.exec(`DELETE FROM mail_ops WHERE message_id = $1 AND kind IN (`+kinds+`) AND attempts = 0`,
 			op.MessageID); err != nil {
 			return err
 		}
@@ -903,15 +930,20 @@ type AIDoc struct {
 // SearchForAI returns a user's messages that best match the words, most
 // relevant first; with no words, the most recent ones. maxText limits the
 // text returned per message.
-func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int) ([]AIDoc, error) {
+func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int, scope *MailScope) ([]AIDoc, error) {
 	terms := make([]string, len(words))
 	for i, w := range words {
 		terms[i] = w + ":*" // prefix match; words are letters and digits only
 	}
+	args := []any{userID, strings.Join(terms, " | "), limit, maxText}
+	where := ""
+	if c := scope.clause("", func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }); c != "" {
+		where = " AND " + c
+	}
 	rows, err := t.query(`SELECT id, subject, from_name, from_address, sort_date, left(text_body, $4)
-		FROM messages WHERE user_id = $1 AND ($2 = '' OR search @@ to_tsquery('simple', $2))
+		FROM messages WHERE user_id = $1 AND ($2 = '' OR search @@ to_tsquery('simple', $2))`+where+`
 		ORDER BY CASE WHEN $2 = '' THEN 0 ELSE ts_rank_cd(search, to_tsquery('simple', $2)) END DESC, sort_date DESC
-		LIMIT $3`, userID, strings.Join(terms, " | "), limit, maxText)
+		LIMIT $3`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -925,4 +957,13 @@ func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int) ([]A
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+func hasFlag(flags []string, f string) bool {
+	for _, x := range flags {
+		if strings.EqualFold(x, f) {
+			return true
+		}
+	}
+	return false
 }

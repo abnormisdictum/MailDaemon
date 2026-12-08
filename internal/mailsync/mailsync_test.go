@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -140,7 +141,46 @@ func (f *fakeIMAP) handle(c net.Conn) {
 		case strings.HasPrefix(cmd, "LOGIN "):
 			fmt.Fprintf(c, "%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "LIST "):
-			fmt.Fprintf(c, "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Archive\r\n* LIST (\\Sent) \"/\" Sent\r\n* LIST (\\All) \"/\" \"All Mail\"\r\n%s OK\r\n", tag)
+			names := []string{}
+			for n := range f.boxes {
+				names = append(names, n)
+			}
+			if _, ok := f.boxes["All Mail"]; !ok {
+				names = append(names, "All Mail")
+			}
+			sort.Strings(names)
+			for _, n := range names {
+				attrs := map[string]string{"Sent": `\Sent`, "All Mail": `\All`}[n]
+				fmt.Fprintf(c, "* LIST (%s) \"/\" \"%s\"\r\n", attrs, n)
+			}
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "CREATE "):
+			name := unquote(strings.TrimPrefix(cmd, "CREATE "))
+			if _, ok := f.boxes[name]; ok {
+				fmt.Fprintf(c, "%s NO [ALREADYEXISTS] exists\r\n", tag)
+				break
+			}
+			f.boxes[name], f.flags[name] = map[int]string{}, map[int]map[string]bool{}
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "RENAME "):
+			parts := strings.Split(strings.TrimPrefix(cmd, "RENAME "), "\" \"")
+			from, to := unquote(parts[0]), unquote(parts[1])
+			for n := range f.boxes {
+				if n == from || strings.HasPrefix(n, from+"/") {
+					nn := to + strings.TrimPrefix(n, from)
+					f.boxes[nn], f.flags[nn] = f.boxes[n], f.flags[n]
+					delete(f.boxes, n)
+					delete(f.flags, n)
+				}
+			}
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "DELETE "):
+			name := unquote(strings.TrimPrefix(cmd, "DELETE "))
+			delete(f.boxes, name)
+			delete(f.flags, name)
+			fmt.Fprintf(c, "%s OK\r\n", tag)
+		case strings.HasPrefix(cmd, "SUBSCRIBE "), strings.HasPrefix(cmd, "UNSUBSCRIBE "):
+			fmt.Fprintf(c, "%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "EXAMINE "), strings.HasPrefix(cmd, "SELECT "):
 			_, name, _ := strings.Cut(cmd, " ")
 			box = unquote(name)

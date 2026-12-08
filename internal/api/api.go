@@ -16,6 +16,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
+	"github.com/abnormisdictum/maildaemon/internal/tagger"
 )
 
 // Server holds the API's dependencies.
@@ -40,6 +41,9 @@ type Server struct {
 	noStreamMu sync.Mutex
 	noStream   map[string]time.Time // AI server+model pairs that cannot stream, until when
 
+	proposals ttlStore[proposal] // AI proposals waiting for confirmation
+	tagger    *tagger.Tagger     // automatic AI tagging (may be nil)
+
 	mfaSteps   ttlStore[mfaStep]   // sign-ins waiting for a second factor
 	challenges ttlStore[challenge] // passkey challenges
 
@@ -48,14 +52,14 @@ type Server struct {
 }
 
 // New creates the API server. web serves the embedded UI.
-func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, emb *embedder.Embedder, version string, web http.Handler) *Server {
+func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, emb *embedder.Embedder, tag *tagger.Tagger, version string, web http.Handler) *Server {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		panic(err)
 	}
 	return &Server{
 		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
-		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key,
+		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
 	}
 }
 
@@ -169,6 +173,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/mail/messages/{id}", s.authed(anyUser, s.deleteMessage))
 	mux.HandleFunc("POST /api/v1/mail/messages/{id}/move", s.authed(anyUser, s.moveMessage))
 	mux.HandleFunc("POST /api/v1/mail/messages/bulk", s.authed(anyUser, s.slow(5*time.Minute, s.bulkMessages)))
+	mux.HandleFunc("GET /api/v1/mail/tags", s.authed(anyUser, s.listTags))
+	mux.HandleFunc("POST /api/v1/mail/mailboxes", s.authed(anyUser, s.slow(2*time.Minute, s.createFolder)))
+	mux.HandleFunc("PATCH /api/v1/mail/mailboxes/{id}", s.authed(anyUser, s.slow(2*time.Minute, s.renameFolder)))
+	mux.HandleFunc("DELETE /api/v1/mail/mailboxes/{id}", s.authed(anyUser, s.slow(3*time.Minute, s.deleteFolder)))
+	mux.HandleFunc("GET /api/v1/mail/rules", s.authed(anyUser, s.listRules))
+	mux.HandleFunc("POST /api/v1/mail/rules", s.authed(anyUser, s.createRule))
+	mux.HandleFunc("POST /api/v1/mail/rules/preview", s.authed(anyUser, s.slow(time.Minute, s.previewRuleHandler)))
+	mux.HandleFunc("POST /api/v1/mail/rules/order", s.authed(anyUser, s.orderRules))
+	mux.HandleFunc("PUT /api/v1/mail/rules/{id}", s.authed(anyUser, s.updateRule))
+	mux.HandleFunc("DELETE /api/v1/mail/rules/{id}", s.authed(anyUser, s.deleteRule))
+	mux.HandleFunc("POST /api/v1/mail/rules/{id}/run", s.authed(anyUser, s.slow(5*time.Minute, s.runRule)))
+	mux.HandleFunc("GET /api/v1/me/prefs", s.authed(anyUser, s.getPrefs))
+	mux.HandleFunc("PUT /api/v1/me/prefs", s.authed(anyUser, s.savePrefs))
+	mux.HandleFunc("POST /api/v1/ai/proposals/{id}", s.authed(anyUser, s.slow(5*time.Minute, s.executeProposal)))
+	mux.HandleFunc("DELETE /api/v1/ai/proposals/{id}", s.authed(anyUser, s.discardProposal))
 	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/changes", s.authed(anyUser, s.accountChanges))
 	mux.HandleFunc("GET /api/v1/mail/providers", s.authed(anyUser, s.providers))
 	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/start", s.authed(anyUser, s.startMicrosoft))

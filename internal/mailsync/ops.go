@@ -72,7 +72,7 @@ func (w *Worker) applyIMAPOps(ctx context.Context, a store.MailAccount, c *mailc
 
 func (w *Worker) applyIMAPOp(ctx context.Context, c *mailclient.IMAP, op store.MailOp, selectBox func(string) error) error {
 	switch op.Kind {
-	case "seen", "unseen":
+	case "seen", "unseen", "flag", "unflag":
 		// Act on where the message is now; it may have moved since.
 		var ref *store.MessageRef
 		err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
@@ -93,6 +93,9 @@ func (w *Worker) applyIMAPOp(ctx context.Context, c *mailclient.IMAP, op store.M
 		}
 		if err := selectBox(ref.RemoteName); err != nil {
 			return err
+		}
+		if op.Kind == "flag" || op.Kind == "unflag" {
+			return c.StoreFlag(*ref.RemoteUID, op.Kind == "flag", `\Flagged`)
 		}
 		return c.StoreFlag(*ref.RemoteUID, op.Kind == "seen", `\Seen`)
 
@@ -170,9 +173,10 @@ func (w *Worker) applyPOP3Ops(ctx context.Context, a store.MailAccount, c *mailc
 	return nil
 }
 
-// refreshSeen copies read state from the server for messages already
-// downloaded. With CONDSTORE it runs only when something changed.
-func (w *Worker) refreshSeen(ctx context.Context, c *mailclient.IMAP, mb *store.Mailbox, status *mailclient.MailboxStatus) error {
+// refreshFlags copies read state and stars (\Flagged) from the server for
+// messages already downloaded. With CONDSTORE it runs only when something
+// changed.
+func (w *Worker) refreshFlags(ctx context.Context, c *mailclient.IMAP, mb *store.Mailbox, status *mailclient.MailboxStatus) error {
 	if status.HighestModSeq != 0 && status.HighestModSeq == mb.ModSeq {
 		return nil
 	}
@@ -182,12 +186,14 @@ func (w *Worker) refreshSeen(ctx context.Context, c *mailclient.IMAP, mb *store.
 	}
 	uids := make([]int64, 0, len(flags))
 	seen := make([]bool, 0, len(flags))
+	flagged := make([]bool, 0, len(flags))
 	for uid, f := range flags {
 		uids = append(uids, uid)
 		seen = append(seen, hasFlag(f, `\Seen`))
+		flagged = append(flagged, hasFlag(f, `\Flagged`))
 	}
 	return w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
-		if err := tx.ApplyServerSeen(mb.ID, uids, seen); err != nil {
+		if err := tx.ApplyServerFlags(mb.ID, uids, seen, flagged); err != nil {
 			return err
 		}
 		mb.ModSeq = status.HighestModSeq

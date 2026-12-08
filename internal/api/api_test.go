@@ -26,7 +26,11 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
+	"github.com/abnormisdictum/maildaemon/internal/tagger"
 )
+
+// lastServer is the server testServer made last (tests run one at a time).
+var lastServer *Server
 
 func testServer(t *testing.T) (*httptest.Server, string, *store.Store) {
 	t.Helper()
@@ -69,8 +73,9 @@ func testServer(t *testing.T) (*httptest.Server, string, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(log, st, set, mailsync.New(log, st, set), embedder.New(log, st, set, vectors), "test", http.NotFoundHandler())
+	s := New(log, st, set, mailsync.New(log, st, set), embedder.New(log, st, set, vectors), tagger.New(log, st, set), "test", http.NotFoundHandler())
 	s.proxyAllowLoopback = true // the fake remote servers in tests run on 127.0.0.1
+	lastServer = s
 	token, err := s.PrepareSetup(context.Background())
 	if err != nil || token == "" {
 		t.Fatalf("setup token: %q %v", token, err)

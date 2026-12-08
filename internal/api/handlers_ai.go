@@ -92,7 +92,12 @@ func (s *Server) aiStatus(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"available": reason == "", "reason": reason, "model": model})
+	pol, err := s.aiPolicy(r.Context(), current(r).User.TenantID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": reason == "", "reason": reason, "model": model,
+		"permissions": map[string]bool{"actions": pol.Actions, "delete": pol.Delete, "rules": pol.Rules, "auto_tag": pol.AutoTag}})
 	return nil
 }
 
@@ -326,6 +331,9 @@ type askRequest struct {
 	Model     string `json:"model"`
 	MessageID string `json:"message_id"` // optional: the message the user has open
 	Stream    bool   `json:"stream"`     // send the answer as it is written (see aiReply)
+	// Optional: ask about one account or one folder only.
+	AccountID string `json:"account_id"`
+	MailboxID string `json:"mailbox_id"`
 }
 
 func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
@@ -335,6 +343,14 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	q, err := clean("question", "Question", req.Question, 1, 2000)
+	if err != nil {
+		return err
+	}
+	scope, err := s.aiScope(r, req.AccountID, req.MailboxID)
+	if err != nil {
+		return err
+	}
+	policy, err := s.aiPolicy(r.Context(), p.User.TenantID)
 	if err != nil {
 		return err
 	}
@@ -361,6 +377,9 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 			if err != nil {
 				return err
 			}
+			if !scope.Allows(open.AccountID, open.MailboxID) {
+				return forbidden(outsideScope)
+			}
 			text := open.TextBody
 			if len([]rune(text)) > openDocChars {
 				text = string([]rune(text)[:openDocChars])
@@ -386,13 +405,13 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 		limit := len(docs) + askDocs
 		// Messages close in meaning first, leaving room for exact keyword matches.
 		if qvec != nil {
-			near, err := tx.SemanticSearch(p.User.ID, embedModel, qvec, askDocs, askDocChars)
+			near, err := tx.SemanticSearch(p.User.ID, embedModel, qvec, askDocs, askDocChars, scope)
 			if err != nil {
 				return err
 			}
 			add(near, limit-askDocs/4)
 		}
-		found, err := tx.SearchForAI(p.User.ID, questionWords(q), askDocs, askDocChars)
+		found, err := tx.SearchForAI(p.User.ID, questionWords(q), askDocs, askDocChars, scope)
 		if err != nil {
 			return err
 		}
@@ -413,16 +432,25 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	if len(docs) == 0 {
 		ctxText.WriteString("(No emails matched the question.)\n")
 	}
+	tools, err := s.toolPrompt(r, policy, scope)
+	if err != nil {
+		return err
+	}
 	messages := []ai.Message{
 		{Role: "system", Content: "You are the mail assistant in MailDaemon, helping " + p.User.Name + ". " +
 			"Answer the question using only the emails below. Cite the emails you used as [1], [2] and so on. " +
 			"If the emails do not contain the answer, say so plainly instead of guessing. " + dataRule + " " +
 			"Answer in the language of the question, concisely, in plain text without Markdown tables. Today is " +
-			time.Now().Format("Monday 2 January 2006") + "."},
-		{Role: "user", Content: "Emails:\n\n" + ctxText.String() + "\nQuestion: " + q},
+			time.Now().Format("Monday 2 January 2006") + "." + tools},
+		{Role: "user", Content: "Emails:\n\n" + ctxText.String() + "\nRequest: " + q},
 	}
 	return s.aiReply(w, r, req.Stream, req.Model, messages, func(answer, model string) map[string]any {
-		return map[string]any{"answer": answer, "model": model, "sources": docs, "search": searchMode, "search_note": searchNote}
+		out := map[string]any{"answer": answer, "model": model, "sources": docs, "search": searchMode, "search_note": searchNote}
+		if tools != "" {
+			text, proposal := s.makeProposal(r, answer, policy, scope)
+			out["answer"], out["proposal"] = text, proposal
+		}
+		return out
 	})
 }
 
@@ -440,6 +468,13 @@ func (s *Server) loadForAI(r *http.Request, id string) (*store.MessageDetail, st
 		return err
 	}); err != nil {
 		return nil, "", err
+	}
+	scope, err := s.aiScope(r, "", "")
+	if err != nil {
+		return nil, "", err
+	}
+	if !scope.Allows(d.AccountID, d.MailboxID) {
+		return nil, "", forbidden(outsideScope)
 	}
 	text := d.TextBody
 	if len([]rune(text)) > summarizeChars {

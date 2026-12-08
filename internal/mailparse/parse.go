@@ -80,7 +80,32 @@ type Message struct {
 	TextBody       string
 	Snippet        string
 	HasAttachments bool
+	Importance     int      // as the sender set it: 1 high, -1 low, 0 normal or unset
 	Errors         []string // every error in the message, prefixed with its part path
+}
+
+// importance reads X-Priority (1-2 high, 4-5 low) and Importance (high, low).
+func importance(h []Header) int {
+	for _, f := range h {
+		v := strings.ToLower(strings.TrimSpace(f.Value))
+		switch strings.ToLower(f.Name) {
+		case "x-priority":
+			if v != "" && (v[0] == '1' || v[0] == '2') {
+				return 1
+			}
+			if v != "" && (v[0] == '4' || v[0] == '5') {
+				return -1
+			}
+		case "importance":
+			if v == "high" {
+				return 1
+			}
+			if v == "low" {
+				return -1
+			}
+		}
+	}
+	return 0
 }
 
 var wordDecoder = &mime.WordDecoder{CharsetReader: charsetReader}
@@ -131,6 +156,7 @@ func Parse(raw []byte) (m *Message) {
 	}
 	m.Snippet = snippet(m.TextBody, 200)
 	m.HasAttachments = hasAttachments(m.Root)
+	m.Importance = importance(m.Root.Headers)
 	return m
 }
 

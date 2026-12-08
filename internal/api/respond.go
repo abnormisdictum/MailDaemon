@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"github.com/abnormisdictum/maildaemon/internal/actions"
+	"github.com/abnormisdictum/maildaemon/internal/store"
 	"net/http"
 	"strings"
 )
@@ -53,6 +55,15 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var p *problem
 	if errors.As(err, &p) {
 		writeProblem(w, p)
+		return
+	}
+	var ae *actions.Error
+	if errors.As(err, &ae) {
+		writeProblem(w, badRequest(ae.Field, ae.Msg))
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeProblem(w, notFound())
 		return
 	}
 	s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)

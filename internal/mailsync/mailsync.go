@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,9 @@ type Worker struct {
 	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
 	MicrosoftAuthority string
 
+	// OnStored, if set, is called with the messages a sync stored (in
+	// batches), before OnNewMail. Rules run here.
+	OnStored func(ctx context.Context, a store.MailAccount, ids []string)
 	// OnNewMail, if set, is called after a sync stored new messages.
 	OnNewMail func()
 
@@ -135,6 +139,13 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 			w.log.Warn("cannot record sync result", "account", a.ID, "err", err)
 		}
 	}
+	if w.OnStored != nil {
+		for ids := stats.ids; len(ids) > 0; {
+			n := min(500, len(ids))
+			w.OnStored(context.WithoutCancel(ctx), a, ids[:n])
+			ids = ids[n:]
+		}
+	}
 	if stats.stored > 0 && w.OnNewMail != nil {
 		w.OnNewMail()
 	}
@@ -142,7 +153,10 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 		"skipped", stats.skipped, "seconds", int(time.Since(start).Seconds()), "error", status)
 }
 
-type stats struct{ stored, skipped int }
+type stats struct {
+	stored, skipped int
+	ids             []string // stored messages
+}
 
 // Microsoft returns the Microsoft app registration from the platform settings.
 func (w *Worker) Microsoft(ctx context.Context) (oauth.Microsoft, error) {
@@ -273,10 +287,24 @@ func mailboxRole(name string, attrs []string) string {
 	return ""
 }
 
+// skipMailbox reports folders that cannot hold messages.
 func skipMailbox(attrs []string) bool {
 	for _, a := range attrs {
 		switch strings.ToLower(a) {
-		case `\noselect`, `\nonexistent`, `\all`: // \All (e.g. Gmail "All Mail") only duplicates other folders
+		case `\noselect`, `\nonexistent`:
+			return true
+		}
+	}
+	return false
+}
+
+// isAllMail reports a folder holding every message of the account (\All,
+// such as Gmail's "All Mail"). It is synced so that messages in no other
+// folder (archived ones) are backed up too, but copies of messages already
+// stored from another folder are not stored twice.
+func isAllMail(attrs []string) bool {
+	for _, a := range attrs {
+		if strings.EqualFold(a, `\all`) {
 			return true
 		}
 	}
@@ -300,6 +328,9 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	if err != nil {
 		return st, fmt.Errorf("IMAP: cannot list folders: %w", err)
 	}
+	// All Mail last, so that its copies of messages in other folders are
+	// recognized and only messages in no other folder are stored from it.
+	sort.SliceStable(boxes, func(i, j int) bool { return !isAllMail(boxes[i].Attributes) && isAllMail(boxes[j].Attributes) })
 	var problems []string
 	for _, b := range boxes {
 		if ctx.Err() != nil {
@@ -361,7 +392,7 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 	if status.Exists == 0 {
 		return save(lastUID)
 	}
-	if err := w.refreshSeen(ctx, c, mb, status); err != nil {
+	if err := w.refreshFlags(ctx, c, mb, status); err != nil {
 		return err
 	}
 	if status.UIDNext > 0 && status.UIDNext <= lastUID+1 {
@@ -411,11 +442,18 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 				if ok, err := tx.Tombstoned(a.ID, sha(raw)); err != nil || ok {
 					return err
 				}
-				_, err := tx.StoreMessage(store.NewMessage{TenantID: a.TenantID, UserID: a.UserID, AccountID: a.ID,
+				// All Mail: already backed up from another folder.
+				if isAllMail(mb.Attributes) {
+					if ok, err := tx.HasSHAElsewhere(a.ID, mb.ID, sha(raw)); err != nil || ok {
+						return err
+					}
+				}
+				id, err := tx.StoreMessage(store.NewMessage{TenantID: a.TenantID, UserID: a.UserID, AccountID: a.ID,
 					MailboxID: mb.ID, RemoteUID: &uidCopy, InternalDate: m.InternalDate, Flags: m.Flags,
 					Seen: hasFlag(m.Flags, `\Seen`)}, parsed)
 				if err == nil {
 					st.stored++
+					st.ids = append(st.ids, id)
 				}
 				return err
 			})
@@ -495,14 +533,16 @@ func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient
 		}
 		uidl := m.UIDL
 		parsed := mailparse.Parse(raw)
-		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
-			_, err := tx.StoreMessage(store.NewMessage{TenantID: a.TenantID, UserID: a.UserID, AccountID: a.ID,
+		var id string
+		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+			id, err = tx.StoreMessage(store.NewMessage{TenantID: a.TenantID, UserID: a.UserID, AccountID: a.ID,
 				MailboxID: mb.ID, POP3UIDL: &uidl}, parsed)
 			return err
 		}); err != nil {
 			return st, fmt.Errorf("storing message %s: %w", uidl, err)
 		}
 		st.stored++
+		st.ids = append(st.ids, id)
 	}
 	return st, nil
 }
