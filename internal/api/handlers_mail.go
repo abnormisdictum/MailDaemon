@@ -462,18 +462,6 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) error {
-	var d *store.MessageDetail
-	if err := s.withMail(r, func(tx *store.Tx) (err error) {
-		d, err = tx.MessageByID(r.PathValue("id"))
-		return err
-	}); err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, d)
-	return nil
-}
-
 type updateMessageRequest struct {
 	Seen bool `json:"seen"`
 }

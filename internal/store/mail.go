@@ -607,6 +607,13 @@ func (t *Tx) PartContent(partID string) (content []byte, filename, contentType s
 	return c, filename, contentType, mapErr(err)
 }
 
+// PartText returns a text part's content as UTF-8.
+func (t *Tx) PartText(partID string) (string, error) {
+	var s string
+	err := t.queryRow(`SELECT coalesce(text, '') FROM message_parts WHERE id = $1`, partID).Scan(&s)
+	return s, mapErr(err)
+}
+
 // RawMessage returns a message's exact bytes and subject.
 func (t *Tx) RawMessage(id string) (raw []byte, subject string, err error) {
 	err = t.queryRow(`SELECT raw, subject FROM messages WHERE id = $1`, id).Scan(&raw, &subject)

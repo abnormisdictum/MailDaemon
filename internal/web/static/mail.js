@@ -1,10 +1,11 @@
 // Mail: accounts, folders, message list, reader and compose.
-// Mail is shown as plain text only: HTML is never rendered, which blocks
-// tracking images, scripts and phishing layouts.
+// HTML mail is shown sanitized in a sandboxed frame without scripts, with
+// remote content blocked until the user allows it (see bodyView).
 import {
   h, api, apiStream, streamText, ApiError, toast, field, bindForm, formError, openDialog, confirmAction,
   fmtDateTime, fmtAgo,
 } from "./lib.js";
+import { renderMarkdown, looksLikeMarkdown } from "./markdown.js";
 
 const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
 
@@ -34,6 +35,7 @@ export async function mailView(main) {
     messages: [], next: "", open: null, timer: null, providers: { microsoft: false },
     ai: { available: false, reason: "", model: "" }, aiModels: null, aiHistory: [],
     collapsed: new Set(loadCollapsed()),
+    allowRemote: new Set(), // messages whose remote images the user allowed, until the page reloads
   };
   const sidebar = h("aside", { class: "mail-side", "aria-label": "Folders" });
   const listPane = h("section", { class: "mail-list", "aria-label": "Messages" });
@@ -208,6 +210,70 @@ export async function mailView(main) {
     drawReader(m);
   }
 
+  // ---- message body: HTML, Markdown or plain text ----
+
+  // bodyView shows the message in the best available form, with a switch to
+  // the others. HTML is shown in a sandboxed frame without scripts; remote
+  // images and style sheets load only after the user allows them, and then
+  // through MailDaemon's proxy.
+  function bodyView(m) {
+    const view = m.view || { format: "text" };
+    const text = m.text_body || "";
+    const markdown = view.format === "markdown" || (view.format === "text" && looksLikeMarkdown(text));
+    const modes = [];
+    if (view.format === "html") modes.push(["html", "HTML"]);
+    if (markdown) modes.push(["markdown", "Formatted"]);
+    modes.push(["text", "Plain text"]);
+    let mode = modes[0][0];
+    const box = h("div", { class: "mail-view" });
+
+    function banner() {
+      const allowed = st.allowRemote.has(m.id);
+      const trackers = view.trackers ? ` ${view.trackers} tracking pixel${view.trackers > 1 ? "s were" : " was"} removed.` : "";
+      if (!view.remote) {
+        return trackers ? h("p", { class: "privacy-note" }, `Scripts are blocked.${trackers}`) : null;
+      }
+      if (allowed) {
+        return h("p", { class: "privacy-note" },
+          `Remote images and styles are shown through MailDaemon, so the sender cannot see your IP address, browser or device. Scripts are blocked.${trackers}`);
+      }
+      return h("div", { class: "banner remote-banner", role: "region", "aria-label": "Remote content" },
+        h("div", null,
+          h("strong", null, `Remote images and styles are blocked (${view.remote}).`),
+          h("p", null, `Loading them can tell the sender that you opened this message. If you allow them, they are fetched through MailDaemon, which hides your IP address, browser and device. Scripts stay blocked.${trackers}`)),
+        h("button", { type: "button", class: "small primary", onclick: () => { st.allowRemote.add(m.id); draw(); } },
+          "Show remote images and styles"));
+    }
+
+    function htmlFrame() {
+      const src = `/api/v1/mail/messages/${m.id}/html` + (st.allowRemote.has(m.id) ? "?external=1" : "");
+      const frame = h("iframe", { class: "mail-html", src, title: "Message content", referrerpolicy: "no-referrer",
+        sandbox: "allow-same-origin allow-popups allow-popups-to-escape-sandbox" });
+      frame.addEventListener("load", () => {
+        let doc;
+        try { doc = frame.contentDocument; } catch { return; }
+        if (!doc || !doc.documentElement) return;
+        const fit = () => { frame.style.height = Math.max(80, doc.documentElement.scrollHeight) + "px"; };
+        fit();
+        try { new ResizeObserver(fit).observe(doc.documentElement); } catch { setTimeout(fit, 1500); }
+      });
+      return frame;
+    }
+
+    function draw() {
+      const tabs = modes.length > 1 ? h("div", { class: "view-switch", role: "group", "aria-label": "Show message as" },
+        modes.map(([k, label]) => h("button", { type: "button", class: "small" + (k === mode ? " active" : ""),
+          "aria-pressed": k === mode ? "true" : "false", onclick: () => { mode = k; draw(); } }, label))) : null;
+      let content;
+      if (mode === "html") content = [banner(), htmlFrame()];
+      else if (mode === "markdown") content = renderMarkdown(text);
+      else content = h("pre", { class: "mail-body" }, text || "(This message has no text.)");
+      box.replaceChildren(...[tabs, content].flat().filter(Boolean));
+    }
+    draw();
+    return box;
+  }
+
   function addrs(m, field) {
     return m.addresses?.filter((a) => a.field === field)
       .map((a) => a.name && a.address ? `${a.name} <${a.address}>` : a.name || a.address).join(", ");
@@ -215,9 +281,10 @@ export async function mailView(main) {
 
   function drawReader(m) {
     const rootHeaders = (m.headers || []).filter((x) => x.part_path === "");
-    const attachments = (m.parts || []).filter((p) => !p.multipart && p.path !== "" &&
+    // Images the HTML shows inline (cid:) are part of the message, not attachments.
+    const inlineImage = (p) => m.view?.format === "html" && p.content_id && p.disposition !== "attachment";
+    const attachments = (m.parts || []).filter((p) => !p.multipart && p.path !== "" && !inlineImage(p) &&
       (p.disposition === "attachment" || p.filename || !p.content_type.startsWith("text/")));
-    const hasHTML = (m.parts || []).some((p) => p.content_type === "text/html");
     const account = st.accounts.find((a) => a.id === m.account_id);
     const folder = st.mailboxes.find((x) => x.id === m.mailbox_id);
     const line = (label, value) => value ? h("div", { class: "hdr-line" }, h("span", { class: "muted" }, label), h("span", null, value)) : null;
@@ -253,8 +320,7 @@ export async function mailView(main) {
           h("summary", null, `This message is malformed in ${m.parse_errors.length} place(s). Nothing was lost: the original is stored and can be downloaded.`),
           h("ul", null, m.parse_errors.map((e) => h("li", null, e)))) : null,
         h("div", { class: "ai-summary", hidden: true }),
-        h("pre", { class: "mail-body" }, m.text_body || "(This message has no text.)"),
-        hasHTML ? h("p", { class: "muted small" }, "Shown as plain text. The HTML version is not displayed, which blocks tracking images and scripts. It is stored and included in the original.") : null,
+        bodyView(m),
         attachments.length ? h("div", { class: "attachments" },
           h("h3", { class: "subhead" }, `Attachments (${attachments.length})`),
           attachments.map((p) => h("div", { class: "attachment" },

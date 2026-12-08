@@ -70,6 +70,7 @@ func testServer(t *testing.T) (*httptest.Server, string, *store.Store) {
 		t.Fatal(err)
 	}
 	s := New(log, st, set, mailsync.New(log, st, set), embedder.New(log, st, set, vectors), "test", http.NotFoundHandler())
+	s.proxyAllowLoopback = true // the fake remote servers in tests run on 127.0.0.1
 	token, err := s.PrepareSetup(context.Background())
 	if err != nil || token == "" {
 		t.Fatalf("setup token: %q %v", token, err)

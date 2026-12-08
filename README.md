@@ -72,7 +72,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…` (incl. `/membership`), `/platform/settings…`, `/platform/audit` | Platform administrators |
 | AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft` | Users whose organization allows AI |
-| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`), `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
+| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`, `/html`), `/mail/parts/{id}/content\|inline`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
 
 Security measures:
 
@@ -140,6 +140,46 @@ available everywhere.
 - **New organizations:** creating an organization can add you as its first
   administrator instead of creating a separate account.
 
+## Reading HTML and Markdown mail
+
+The reader shows each message in the best form it has, with a switch to the
+others: **HTML**, **Formatted** (Markdown) or **Plain text**.
+
+**HTML mail:**
+- **Sanitizing:** MailDaemon parses the HTML itself and writes a new
+  document from an allowlist of elements and attributes. Scripts, event
+  handlers, forms, frames, plugins, SVG, `<meta refresh>` and `<base>`
+  never reach the browser.
+- **Scripts:** besides being removed, they are blocked twice more. The
+  document is served with a Content-Security-Policy of `script-src 'none'`,
+  and it is shown in a sandboxed iframe that allows no scripts.
+- **Remote images and styles:** blocked until you press *Show remote images
+  and styles* in the banner above the message. The policy only lets the
+  document load from MailDaemon itself, so a sanitizer mistake still could
+  not reach another server.
+- **Tracking:** tracking pixels (tiny or hidden images, and known
+  open-tracking URLs) are removed even when remote content is allowed, and
+  links lose tracking parameters such as `utm_*`, `fbclid` and `mc_eid`.
+
+**No fingerprinting:**
+- **Proxy:** allowed remote content is fetched by MailDaemon's proxy, not by
+  your browser. The sender sees the server's address and a fixed user agent,
+  never your IP address, browser, language, cookies or referrer.
+- **CSS:** resources inside `@media`, `@supports` and `@container` rules,
+  `image-set()` and `srcset` are never loaded. Which one loaded would reveal
+  your screen size, pixel density, colour scheme or browser. Web fonts,
+  `@import` in style sheets, and prefetch or preconnect links are dropped.
+- **Links:** links open in a new tab without a referrer.
+- **Proxy limits:** proxy URLs are signed per user, so the proxy cannot be
+  used by anyone else or for other URLs. It only connects to public
+  addresses, so it can't reach your LAN. It only returns raster images and
+  sanitized CSS (no SVG), up to 10 MB.
+
+**Markdown:** messages sent as `text/markdown`, or plain text that looks like
+Markdown, are shown formatted. That covers headings, emphasis, lists,
+tables, code, quotes and links. The renderer builds page elements directly,
+never HTML, and shows images as links instead of loading them.
+
 ## Mail
 
 MailDaemon is a mail client. Each user adds their existing accounts:
@@ -203,7 +243,7 @@ is fuzz-tested.
 **Privacy:**
 - Mail is visible only to its owner. Row-level security hides it from
   organization and platform administrators too.
-- HTML mail is shown as plain text, so tracking images and scripts never load.
+- HTML mail is sanitized and shown without scripts; remote images load only when allowed, through a proxy (see *Reading HTML and Markdown mail*).
 - Downloads are always served as files, never rendered in the browser.
 
 **Limits and policy:**

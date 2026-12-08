@@ -32,6 +32,11 @@ type Server struct {
 	flowOnce  sync.Once
 	flows     *flowStore
 
+	proxyKey           []byte // signs proxied URLs in HTML mail
+	proxyOnce          sync.Once
+	proxyHTTP          *http.Client
+	proxyAllowLoopback bool // tests only
+
 	noStreamMu sync.Mutex
 	noStream   map[string]time.Time // AI server+model pairs that cannot stream, until when
 
@@ -44,9 +49,13 @@ type Server struct {
 
 // New creates the API server. web serves the embedded UI.
 func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mailsync.Worker, emb *embedder.Embedder, version string, web http.Handler) *Server {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic(err)
+	}
 	return &Server{
 		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
-		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
+		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key,
 	}
 }
 
@@ -152,6 +161,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/mail/messages/{id}", s.authed(anyUser, s.updateMessage))
 	mux.HandleFunc("GET /api/v1/mail/messages/{id}/raw", s.authed(anyUser, s.rawMessage))
 	mux.HandleFunc("GET /api/v1/mail/parts/{id}/content", s.authed(anyUser, s.partContent))
+	mux.HandleFunc("GET /api/v1/mail/parts/{id}/inline", s.authed(anyUser, s.partInline))
+	mux.HandleFunc("GET /api/v1/mail/messages/{id}/html", s.authed(anyUser, s.messageHTML))
+	mux.HandleFunc("GET /api/v1/mail/proxy", s.authed(anyUser, s.mailProxy))
 	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.slow(4*time.Minute, s.sendMessage)))
 	mux.HandleFunc("DELETE /api/v1/mail/messages/{id}", s.authed(anyUser, s.deleteMessage))
 	mux.HandleFunc("POST /api/v1/mail/messages/{id}/move", s.authed(anyUser, s.moveMessage))

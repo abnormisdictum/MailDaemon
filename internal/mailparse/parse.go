@@ -569,7 +569,7 @@ func findBodies(p *Part) (text, html *Part) {
 			return // do not show an attached message's text as the body
 		}
 		if !p.Multipart && !isAttachment(p) {
-			if text == nil && p.ContentType == "text/plain" {
+			if text == nil && (p.ContentType == "text/plain" || p.ContentType == "text/markdown" || p.ContentType == "text/x-markdown") {
 				text = p
 			}
 			if html == nil && p.ContentType == "text/html" {
