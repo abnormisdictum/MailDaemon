@@ -340,3 +340,65 @@ func TestXOAUTH2(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestCapabilitiesAfterSignIn: like Gmail, the server lists MOVE and UIDPLUS
+// only after sign-in; the client must ask again and then move.
+func TestCapabilitiesAfterSignIn(t *testing.T) {
+	for _, method := range []string{"LOGIN", "AUTHENTICATE PLAIN", "AUTHENTICATE XOAUTH2"} {
+		port := serve(t, func(r *bufio.Reader, w net.Conn) {
+			fmt.Fprint(w, "* OK ready\r\n")
+			signedIn := false
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				tag, cmd, _ := strings.Cut(strings.TrimRight(line, "\r\n"), " ")
+				switch {
+				case cmd == "CAPABILITY" && !signedIn:
+					extra := map[string]string{"LOGIN": "", "AUTHENTICATE PLAIN": " AUTH=PLAIN", "AUTHENTICATE XOAUTH2": " AUTH=XOAUTH2"}[method]
+					fmt.Fprintf(w, "* CAPABILITY IMAP4rev1%s\r\n%s OK\r\n", extra, tag)
+				case cmd == "CAPABILITY":
+					fmt.Fprintf(w, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS CONDSTORE\r\n%s OK\r\n", tag)
+				case strings.HasPrefix(cmd, "LOGIN "):
+					signedIn = true
+					fmt.Fprintf(w, "%s OK logged in\r\n", tag)
+				case strings.HasPrefix(cmd, "AUTHENTICATE "):
+					fmt.Fprint(w, "+ \r\n")
+					r.ReadString('\n')
+					signedIn = true
+					fmt.Fprintf(w, "%s OK authenticated\r\n", tag)
+				case strings.HasPrefix(cmd, "UID MOVE 7 "):
+					fmt.Fprintf(w, "* OK [COPYUID 1 7 42] moved\r\n%s OK done\r\n", tag)
+				case cmd == "LOGOUT":
+					fmt.Fprintf(w, "%s OK\r\n", tag)
+					return
+				default:
+					fmt.Fprintf(w, "%s BAD unexpected %q\r\n", tag, cmd)
+				}
+			}
+		})
+		c, err := DialIMAP(context.Background(), testDialer, Endpoint{Host: "127.0.0.1", Port: port, Security: SecurityNone}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.HasCap("MOVE") {
+			t.Fatalf("%s: MOVE before sign-in", method)
+		}
+		ep := Endpoint{Username: "u", Password: "p"}
+		if method == "AUTHENTICATE XOAUTH2" {
+			ep.OAuthToken = "tok"
+		}
+		if err := c.Authenticate(ep); err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if !c.HasCap("MOVE") || !c.HasCap("UIDPLUS") || !c.HasCap("CONDSTORE") {
+			t.Fatalf("%s: capabilities after sign-in not read", method)
+		}
+		uid, err := c.Move(7, "Archive")
+		if err != nil || uid != 42 {
+			t.Fatalf("%s: move: %d %v", method, uid, err)
+		}
+		c.Close()
+	}
+}

@@ -120,7 +120,18 @@ func (c *IMAP) Authenticate(ep Endpoint) error {
 	}
 	ir := base64.StdEncoding.EncodeToString(xoauth2(ep.Username, ep.OAuthToken))
 	_, err := c.run([]any{"AUTHENTICATE XOAUTH2"}, saslOnce(ir))
-	return authErr(err)
+	return c.signedIn(authErr(err))
+}
+
+// signedIn reads the capabilities again after a successful sign-in. Servers
+// may announce more once the user is known (Gmail lists MOVE, UIDPLUS and
+// CONDSTORE only then), and RFC 3501 tells clients not to rely on the list
+// from before.
+func (c *IMAP) signedIn(err error) error {
+	if err != nil {
+		return err
+	}
+	return c.capability()
 }
 
 // saslOnce answers the first continuation with the initial response and any
@@ -147,13 +158,13 @@ func (c *IMAP) Login(user, pass string) error {
 	if c.caps["AUTH=PLAIN"] {
 		ir := base64.StdEncoding.EncodeToString([]byte("\x00" + user + "\x00" + pass))
 		_, err := c.run([]any{"AUTHENTICATE PLAIN"}, saslOnce(ir))
-		return authErr(err)
+		return c.signedIn(authErr(err))
 	}
 	if c.caps["LOGINDISABLED"] {
 		return errors.New("server refuses passwords on an unencrypted connection; use SSL/TLS or STARTTLS")
 	}
 	_, err := c.run([]any{"LOGIN ", astring(user), " ", astring(pass)}, nil)
-	return authErr(err)
+	return c.signedIn(authErr(err))
 }
 
 func authErr(err error) error {
