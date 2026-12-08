@@ -105,7 +105,7 @@ fun MailScreen(m: AppModel, mail: MailModel) {
             mail.selecting -> mail.clearSelection()
             else -> {
                 searching = false
-                mail.setFilter(mail.filter.copy(query = ""))
+                mail.applyFilter(mail.filter.copy(query = ""))
             }
         }
     }
@@ -248,7 +248,7 @@ private fun FilterMenu(mail: MailModel, open: Boolean, onClose: () -> Unit) {
         DropdownMenuItem(
             text = { Text(label) },
             leadingIcon = { if (checked) Icon(Icons.Filled.Check, contentDescription = null) else Spacer(Modifier.size(24.dp)) },
-            onClick = { mail.setFilter(change(f)) },
+            onClick = { mail.applyFilter(change(f)) },
         )
     }
     DropdownMenu(expanded = open, onDismissRequest = onClose) {
@@ -267,7 +267,7 @@ private fun FilterMenu(mail: MailModel, open: Boolean, onClose: () -> Unit) {
         if (f.active) {
             HorizontalDivider()
             DropdownMenuItem(text = { Text("Clear filters") }, onClick = {
-                mail.setFilter(f.copy(unread = false, starred = false, important = false, attachments = false))
+                mail.applyFilter(f.copy(unread = false, starred = false, important = false, attachments = false))
                 onClose()
             })
         }
@@ -282,7 +282,7 @@ private fun SearchBar(mail: MailModel, onClose: () -> Unit) {
     TopAppBar(
         navigationIcon = {
             IconButton(onClick = {
-                mail.setFilter(mail.filter.copy(query = ""))
+                mail.applyFilter(mail.filter.copy(query = ""))
                 onClose()
             }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search") }
         },
@@ -298,7 +298,7 @@ private fun SearchBar(mail: MailModel, onClose: () -> Unit) {
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { mail.setFilter(mail.filter.copy(query = text)) }),
+                keyboardActions = KeyboardActions(onSearch = { mail.applyFilter(mail.filter.copy(query = text)) }),
                 modifier = Modifier.fillMaxWidth().focusRequester(focus),
             )
         },

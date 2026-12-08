@@ -190,7 +190,7 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
         reload()
     }
 
-    fun setFilter(f: Filter) {
+    fun applyFilter(f: Filter) {
         if (f == filter) return
         filter = f
         reload()
