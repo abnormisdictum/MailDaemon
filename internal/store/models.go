@@ -54,7 +54,7 @@ type Session struct {
 	ID         string    `json:"id"`
 	UserID     string    `json:"-"`
 	TenantID   string    `json:"-"`
-	Context    string    `json:"-"` // organization a platform administrator works in
+	Context    string    `json:"-"`   // organization a platform administrator works in
 	SSO        bool      `json:"sso"` // signed in through the organization's identity provider
 	IP         string    `json:"ip"`
 	UserAgent  string    `json:"user_agent"`
