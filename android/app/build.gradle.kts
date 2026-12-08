@@ -18,7 +18,10 @@ val storeFilePath = signingValue("MD_KEYSTORE_FILE", "storeFile")
 
 android {
     namespace = "io.github.abnormisdictum.maildaemon"
-    compileSdk = 37
+    // Compose 1.13 needs the Android 17 QPR SDK (API 37.1).
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "io.github.abnormisdictum.maildaemon"
