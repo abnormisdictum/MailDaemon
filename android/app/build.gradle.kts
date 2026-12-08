@@ -2,7 +2,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
@@ -19,12 +18,12 @@ val storeFilePath = signingValue("MD_KEYSTORE_FILE", "storeFile")
 
 android {
     namespace = "io.github.abnormisdictum.maildaemon"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "io.github.abnormisdictum.maildaemon"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = (System.getenv("MD_VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("MD_VERSION_NAME") ?: "0.1.0-dev"
     }
@@ -56,9 +55,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
     buildFeatures {
         compose = true

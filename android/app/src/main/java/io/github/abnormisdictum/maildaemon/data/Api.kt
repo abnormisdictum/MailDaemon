@@ -117,7 +117,7 @@ class Api(private val store: AppStore) {
         }
 
     private fun check(resp: Response): String {
-        val text = resp.body?.string() ?: ""
+        val text = resp.body.string()
         if (resp.isSuccessful) return text
         val p = try {
             json.decodeFromString(Problem.serializer(), text)
@@ -157,7 +157,7 @@ class Api(private val store: AppStore) {
             }
             resp.use { r ->
                 if (!r.isSuccessful || r.header("Content-Type")?.startsWith("application/x-ndjson") != true) check(r)
-                val source = r.body!!.source()
+                val source = r.body.source()
                 val text = StringBuilder()
                 var done: JsonObject? = null
                 while (done == null) {
@@ -194,7 +194,7 @@ class Api(private val store: AppStore) {
         resp.use { r ->
             if (!r.isSuccessful) check(r)
             into.parentFile?.mkdirs()
-            into.outputStream().use { out -> r.body!!.byteStream().copyTo(out) }
+            into.outputStream().use { out -> r.body.byteStream().copyTo(out) }
         }
         into
     }
@@ -208,7 +208,7 @@ class Api(private val store: AppStore) {
         }
         resp.use { r ->
             if (!r.isSuccessful) check(r)
-            r.body!!.bytes()
+            r.body.bytes()
         }
     }
 
