@@ -556,9 +556,15 @@ body{margin:0;padding:12px 16px;font:15px/1.5 system-ui,-apple-system,"Segoe UI"
 img{max-width:100%;height:auto}img[data-blocked]{background:#eef1f5}
 pre{white-space:pre-wrap}table{border-collapse:collapse}`
 
+// fitCSS comes after the mail's own styles. The reader makes the frame as
+// tall as the message, so the message must not scroll on its own: the page
+// gets one scrollbar, not two.
+const fitCSS = `html:root{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:hidden!important;overflow-x:auto!important}
+html:root>body{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;position:static!important}`
+
 // Document returns the complete HTML document to serve.
 func (r Result) Document() string {
 	return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">" +
 		"<meta name=\"viewport\" content=\"width=device-width\"><style>" + baseCSS + "</style><style>" + r.Styles +
-		"</style></head><body>" + r.Body + "</body></html>"
+		"</style><style>" + fitCSS + "</style></head><body>" + r.Body + "</body></html>"
 }

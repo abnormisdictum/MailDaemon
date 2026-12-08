@@ -97,12 +97,37 @@ func sanitizeCSS(css string, s *sanitizer, inline bool) string {
 			for i < n && (isLetter(css[i]) || css[i] == '-' || css[i] == ':') {
 				i++
 			}
+		case (c >= '0' && c <= '9' || c == '.') && (i == 0 || !isLetter(css[i-1]) && css[i-1] != '-' && css[i-1] != '_'):
+			// Lengths relative to the viewport would grow with the frame,
+			// which is sized to its content: give them a fixed size.
+			j := i
+			for j < n && (css[j] >= '0' && css[j] <= '9' || css[j] == '.') {
+				j++
+			}
+			if unit, ok := viewportUnit(css[j:]); ok && strings.ContainsAny(css[i:j], "0123456789") {
+				out.WriteString("calc(" + css[i:j] + " * 8px)")
+				i = j + len(unit)
+			} else {
+				out.WriteString(css[i:j])
+				i = j
+			}
 		default:
 			out.WriteByte(c)
 			i++
 		}
 	}
 	return strings.TrimSpace(out.String())
+}
+
+// viewportUnit reports a viewport-relative unit (vh, vmin, dvh, ...) at the
+// start of s, not followed by more of a word.
+func viewportUnit(s string) (string, bool) {
+	for _, u := range []string{"vmin", "vmax", "svh", "lvh", "dvh", "vh", "vb"} {
+		if hasFold(s, u) && (len(s) == len(u) || !isLetter(s[len(u)]) && s[len(u)] != '-') {
+			return s[:len(u)], true
+		}
+	}
+	return "", false
 }
 
 func hasFold(s, prefix string) bool {

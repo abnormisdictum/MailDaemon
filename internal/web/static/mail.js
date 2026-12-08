@@ -249,13 +249,29 @@ export async function mailView(main) {
       const src = `/api/v1/mail/messages/${m.id}/html` + (st.allowRemote.has(m.id) ? "?external=1" : "");
       const frame = h("iframe", { class: "mail-html", src, title: "Message content", referrerpolicy: "no-referrer",
         sandbox: "allow-same-origin allow-popups allow-popups-to-escape-sandbox" });
+      // The frame is made exactly as tall as the message (the message cannot
+      // scroll on its own), so the reader pane has the only scrollbar.
       frame.addEventListener("load", () => {
-        let doc;
-        try { doc = frame.contentDocument; } catch { return; }
-        if (!doc || !doc.documentElement) return;
-        const fit = () => { frame.style.height = Math.max(80, doc.documentElement.scrollHeight) + "px"; };
+        let doc, win;
+        try { doc = frame.contentDocument; win = frame.contentWindow; } catch { return; }
+        if (!doc || !doc.documentElement || !doc.body) return;
+        let rounds = 0;
+        const fit = () => {
+          const el = doc.documentElement;
+          const content = Math.max(el.scrollHeight, doc.body.scrollHeight);
+          const scrollbar = Math.max(0, win.innerHeight - el.clientHeight); // a horizontal scrollbar, if any
+          const border = frame.offsetHeight - frame.clientHeight;
+          const want = Math.max(80, Math.ceil(content + scrollbar + border));
+          // Stop if the message keeps growing with the frame.
+          if (Math.abs(want - frame.offsetHeight) > 1 && rounds++ < 50) frame.style.height = want + "px";
+        };
         fit();
-        try { new ResizeObserver(fit).observe(doc.documentElement); } catch { setTimeout(fit, 1500); }
+        try {
+          const ro = new ResizeObserver(fit);
+          ro.observe(doc.body);
+          ro.observe(doc.documentElement);
+        } catch { /* sized once */ }
+        setTimeout(() => { rounds = 0; fit(); }, 1500); // late layout, such as fonts
       });
       return frame;
     }

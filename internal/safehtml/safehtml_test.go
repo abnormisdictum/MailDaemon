@@ -124,3 +124,17 @@ func isEventAttr(a string) bool {
 	name, _, _ := strings.Cut(a, "=")
 	return len(name) > 2 && !strings.ContainsAny(name, `"'&;`)
 }
+
+func TestViewportUnitsFixed(t *testing.T) {
+	r := Sanitize(`<style>.w{min-height:100vh;height:calc(50dvh - 10px)} .k{width:20vw;margin:1.5vh} a1vh{x:y} .vh{color:red}</style><div style="height:100vh">x</div>`, Options{})
+	for _, bad := range []string{"100vh", "50dvh", "1.5vh"} {
+		if strings.Contains(r.Styles+r.Body, bad) {
+			t.Errorf("viewport unit left: %s\n%s", bad, r.Styles+r.Body)
+		}
+	}
+	for _, good := range []string{"calc(100 * 8px)", "calc(1.5 * 8px)", "20vw", "a1vh", ".vh{color:red}"} {
+		if !strings.Contains(r.Styles+r.Body, good) {
+			t.Errorf("missing %q:\n%s", good, r.Styles+r.Body)
+		}
+	}
+}
