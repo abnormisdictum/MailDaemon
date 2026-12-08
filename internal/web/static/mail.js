@@ -234,9 +234,10 @@ export async function mailView(main) {
         prev.hidden = next.hidden = list.length < 2;
         download.href = `/api/v1/mail/parts/${p.id}/content`;
         const kind = kinds[p.id];
+        stage.classList.remove("actual");
         if (kind === "image") {
           const img = h("img", { src: url, alt: p.filename || "Attached image", class: "fit" });
-          img.addEventListener("click", () => img.classList.toggle("fit"));
+          img.addEventListener("click", () => stage.classList.toggle("actual", img.classList.toggle("fit") === false));
           img.title = "Click to switch between fit to window and actual size";
           img.addEventListener("error", () => stage.replaceChildren(h("p", { class: "result bad" }, "This image cannot be shown. Download it instead.")));
           stage.replaceChildren(img);

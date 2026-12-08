@@ -524,14 +524,21 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); cur
 button.link:hover { text-decoration: underline; }
 
 /* Attachment viewer: a large dialog inside MailDaemon. */
-dialog.viewer { width: calc(100vw - 2rem); max-width: 1400px; height: calc(100vh - 2rem); max-height: none; }
-dialog.viewer .dialog-body { padding: 0; height: calc(100% - 3.5rem); }
+/* The window itself never scrolls: header, stage and toolbar share its
+   height, and only an image shown at actual size scrolls, inside the stage. */
+dialog.viewer { width: calc(100vw - 2rem); max-width: 1400px; height: calc(100dvh - 2rem); max-height: none; overflow: hidden; }
+dialog.viewer[open] { display: flex; flex-direction: column; }
+dialog.viewer .dialog-head { flex: none; }
+dialog.viewer .dialog-body { padding: 0; flex: 1; min-height: 0; overflow: hidden; }
 .viewer { display: flex; flex-direction: column; height: 100%; }
-.viewer-stage { flex: 1; min-height: 0; overflow: auto; display: grid; place-items: center; background: var(--surface-2); }
-.viewer-stage img.fit { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
-.viewer-stage img:not(.fit) { cursor: zoom-out; }
-.viewer-frame { width: 100%; height: 100%; border: 0; background: #fff; }
-.viewer-tools { display: flex; align-items: center; gap: 0.5rem; padding: 0.6rem 1rem; border-top: 1px solid var(--border); }
+.viewer-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--surface-2); }
+.viewer-stage img.fit { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+.viewer-stage.actual { overflow: auto; }
+.viewer-stage.actual img { display: block; margin: auto; cursor: zoom-out; }
+.viewer-stage > iframe, .viewer-stage > p { position: absolute; inset: 0; }
+.viewer-stage > p { display: grid; place-items: center; margin: 0; }
+.viewer-frame { width: 100%; height: 100%; border: 0; background: #fff; display: block; }
+.viewer-tools { flex: none; display: flex; align-items: center; gap: 0.5rem; padding: 0.6rem 1rem; border-top: 1px solid var(--border); }
 .viewer-tools .grow { flex: 1; }
 .viewer-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -688,4 +695,6 @@ select.context { width: auto; max-width: 16rem; padding: 0.3rem 0.5rem; font-siz
   table.kv, table.kv tbody, table.kv tr, table.kv td, table.kv th { display: block; width: 100%; }
   table.kv th { padding-bottom: 0; }
 }
-.viewer-stage:has(img:not(.fit)) { place-items: start; }
+
+/* While a dialog is open the page behind it does not scroll. */
+html:has(dialog[open]) { overflow: hidden; }
