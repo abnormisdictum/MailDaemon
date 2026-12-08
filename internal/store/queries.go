@@ -106,9 +106,9 @@ func (t *Tx) CountActiveAdmins(tenantID, excludeUserID string) (int, error) {
 
 // CreateSession stores a session for a hashed token.
 func (t *Tx) CreateSession(s *Session, tokenHash []byte) error {
-	return mapErr(t.queryRow(`INSERT INTO sessions (user_id, tenant_id, token_hash, ip, user_agent, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, last_seen_at`,
-		s.UserID, nullable(s.TenantID), tokenHash, s.IP, s.UserAgent, s.ExpiresAt,
+	return mapErr(t.queryRow(`INSERT INTO sessions (user_id, tenant_id, token_hash, ip, user_agent, expires_at, sso)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, created_at, last_seen_at`,
+		s.UserID, nullable(s.TenantID), tokenHash, s.IP, s.UserAgent, s.ExpiresAt, s.SSO,
 	).Scan(&s.ID, &s.CreatedAt, &s.LastSeenAt))
 }
 
@@ -116,9 +116,9 @@ func (t *Tx) CreateSession(s *Session, tokenHash []byte) error {
 func (t *Tx) SessionByToken(tokenHash []byte) (*Session, *User, error) {
 	var s Session
 	var tid, ctx sql.NullString
-	err := t.queryRow(`SELECT id, user_id, tenant_id, context_tenant_id, ip, user_agent, created_at, last_seen_at, expires_at
+	err := t.queryRow(`SELECT id, user_id, tenant_id, context_tenant_id, ip, user_agent, created_at, last_seen_at, expires_at, sso
 		FROM sessions WHERE token_hash = $1 AND expires_at > now()`, tokenHash).
-		Scan(&s.ID, &s.UserID, &tid, &ctx, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt)
+		Scan(&s.ID, &s.UserID, &tid, &ctx, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt, &s.SSO)
 	if err != nil {
 		return nil, nil, mapErr(err)
 	}
@@ -139,7 +139,7 @@ func (t *Tx) TouchSession(id string) error {
 
 // ListSessions lists a user's active sessions, newest first.
 func (t *Tx) ListSessions(userID string) ([]Session, error) {
-	rows, err := t.query(`SELECT id, ip, user_agent, created_at, last_seen_at, expires_at FROM sessions
+	rows, err := t.query(`SELECT id, ip, user_agent, created_at, last_seen_at, expires_at, sso FROM sessions
 		WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC`, userID)
 	if err != nil {
 		return nil, err
@@ -148,7 +148,7 @@ func (t *Tx) ListSessions(userID string) ([]Session, error) {
 	list := []Session{}
 	for rows.Next() {
 		var s Session
-		if err := rows.Scan(&s.ID, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt, &s.SSO); err != nil {
 			return nil, err
 		}
 		list = append(list, s)

@@ -263,6 +263,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, scope store
 	if err := decode(w, r, &changes); err != nil {
 		return err
 	}
+	if raw, ok := changes["oidc.domains"]; ok && sc == settings.Tenant {
+		if err := s.checkDomainsFree(r, tenantID, raw); err != nil {
+			return err
+		}
+	}
+	defer s.oidcCache.Forget() // a provider's settings may have changed
 	err := s.store.Tx(r.Context(), scope, func(tx *store.Tx) error {
 		keys, err := s.settings.Apply(tx, sc, tenantID, changes, p.User.ID)
 		if err != nil {

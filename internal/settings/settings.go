@@ -6,8 +6,11 @@ package settings
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -52,6 +55,9 @@ type Def struct {
 	Min     int      `json:"min,omitempty"` // int: minimum value; string: minimum length
 	Max     int      `json:"max,omitempty"` // int: maximum value; string: maximum length
 	Options []Option `json:"options,omitempty"`
+	// Check validates a non-empty String, URL or Text value further and
+	// returns it normalized.
+	Check func(string) (string, error) `json:"-"`
 }
 
 // Registry lists every setting.
@@ -68,6 +74,15 @@ var Registry = []Def{
 			{"off", "Not required (users can turn it on themselves)"},
 			{"admins", "Required for administrators (platform and organization)"},
 			{"everyone", "Required for everyone"}}},
+	{Key: "network.trusted_proxies", Scope: Platform, Group: "Security", Label: "Trusted reverse proxies",
+		Help: "IP addresses or networks (CIDR) of your reverse proxies, separated by commas or spaces, for example 172.18.0.0/16 or 10.0.0.5. For requests from these addresses only, MailDaemon takes the client's address from X-Forwarded-For and HTTPS from X-Forwarded-Proto, so sign-in limits, the activity log and secure cookies see the real client. List only proxies you run: a listed address can claim to be any client. Leave empty when MailDaemon is reached directly.",
+		Type: String, Max: 1000, Check: checkCIDRs},
+	{Key: "auth.allow_org_oidc", Scope: Platform, Group: "Single sign-on", Label: "Let organizations use single sign-on (OIDC)",
+		Help: "Lets each organization's administrators connect their own OpenID Connect identity provider (such as Microsoft Entra ID, Google, Keycloak or Authentik) so their users sign in there. Platform administrators always sign in with their own password.",
+		Type: Bool, Default: true},
+	{Key: "auth.oidc_allow_private", Scope: Platform, Group: "Single sign-on", Label: "Allow identity providers on private networks",
+		Help: "Lets organizations use an identity provider at a private address (10.x, 172.16-31.x, 192.168.x), and over plain http:// there. Off, providers must be public and use https://. Loopback and link-local addresses are always refused.",
+		Type: Bool, Default: false},
 	{Key: "auth.session_hours", Scope: Platform, Group: "Security", Label: "Session lifetime (hours)",
 		Help: "How long a sign-in lasts before the user must sign in again. Applies to new sign-ins.",
 		Type: Int, Default: 12, Min: 1, Max: 720},
@@ -141,6 +156,26 @@ var Registry = []Def{
 	{Key: "ai.system_prompt", Scope: Tenant, Group: "AI", Label: "System prompt",
 		Help: "Instructions sent to the model with every AI request from this organization, after the platform's own instructions, for example \"We are a law firm; use formal language.\" Leave empty for none.",
 		Type: Text, Max: 4000},
+	{Key: "oidc.enabled", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Sign in through our identity provider",
+		Help: "Users of this organization can sign in with the identity provider below, with the Sign in with single sign-on button. Register MailDaemon at the provider as a web application (confidential client) with the redirect URL shown below, then enter its details here and press Check provider.",
+		Type: Bool, Default: false},
+	{Key: "oidc.issuer", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Issuer URL",
+		Help: "The provider's issuer, for example https://login.microsoftonline.com/<tenant id>/v2.0, https://accounts.google.com or https://auth.example.com/realms/acme. MailDaemon reads its settings from <issuer>/.well-known/openid-configuration.",
+		Type: URL, Max: 2048},
+	{Key: "oidc.client_id", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Client ID",
+		Type: String, Max: 500},
+	{Key: "oidc.client_secret", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Client secret",
+		Help: "Stored encrypted; it cannot be viewed after saving.",
+		Type: Secret, Max: 2000},
+	{Key: "oidc.domains", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Email domains",
+		Help: "Your organization's email domains, separated by commas, for example acme.com, acme.se. Users who type an address in one of these domains on the sign-in page are sent to your provider, and existing users with such an address are linked to their provider account on first sign-in. A domain can belong to one organization only.",
+		Type: String, Max: 1000, Check: checkDomains},
+	{Key: "oidc.auto_create", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Create accounts on first sign-in",
+		Help: "Someone the provider signs in with an address in one of the email domains, who has no account yet, gets one as a member. Off, an administrator must add each user first.",
+		Type: Bool, Default: false},
+	{Key: "oidc.required", Scope: Tenant, Group: "Single sign-on (OIDC)", Label: "Members must sign in through the provider",
+		Help: "Members can no longer sign in with a password or passkey here. Administrators still can, so a broken provider cannot lock everyone out. Two-factor sign-in for single sign-on is then up to the provider.",
+		Type: Bool, Default: false},
 	{Key: "auth.require_mfa", Scope: Tenant, Group: "Security", Label: "Require two-factor authentication for everyone",
 		Help: "Every user in this organization must add an authenticator app or a passkey the next time they sign in, and can do nothing else until they have. The platform may already require it for administrators or for everyone.",
 		Type: Bool, Default: false},
@@ -343,12 +378,18 @@ func (s *Service) validate(d Def, raw json.RawMessage) (json.RawMessage, error) 
 		return nil, fmt.Errorf("Choose one of the listed options.")
 	default: // String, URL, Text
 		var v string
+		var err error
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, fmt.Errorf("Must be text.")
 		}
 		v = strings.TrimSpace(v)
 		if n := len([]rune(v)); n < d.Min || (d.Max > 0 && n > d.Max) {
 			return nil, fmt.Errorf("Must be %d to %d characters.", d.Min, d.Max)
+		}
+		if d.Check != nil && v != "" {
+			if v, err = d.Check(v); err != nil {
+				return nil, err
+			}
 		}
 		if d.Type == URL && v != "" {
 			u, err := url.Parse(v)
@@ -359,4 +400,76 @@ func (s *Service) validate(d Def, raw json.RawMessage) (json.RawMessage, error) 
 		}
 		return json.Marshal(v)
 	}
+}
+
+// splitList splits a list separated by commas, spaces or line breaks.
+func splitList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) })
+}
+
+// ParseCIDRs reads a list of IP addresses and networks.
+func ParseCIDRs(s string) ([]*net.IPNet, error) {
+	var out []*net.IPNet
+	for _, f := range splitList(s) {
+		if !strings.Contains(f, "/") {
+			ip := net.ParseIP(f)
+			if ip == nil {
+				return nil, fmt.Errorf("%q is not an IP address or network.", f)
+			}
+			bits := 128
+			if ip.To4() != nil {
+				ip, bits = ip.To4(), 32
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			continue
+		}
+		_, n, err := net.ParseCIDR(f)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP address or network.", f)
+		}
+		if ones, _ := n.Mask.Size(); ones == 0 {
+			return nil, fmt.Errorf("%s would trust every address. List only your proxies.", f)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func checkCIDRs(s string) (string, error) {
+	list, err := ParseCIDRs(s)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, len(list))
+	for i, n := range list {
+		parts[i] = n.String()
+	}
+	return strings.Join(parts, ", "), nil
+}
+
+var domainRE = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+
+// ParseDomains reads a list of email domains, lowercased.
+func ParseDomains(s string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range splitList(strings.ToLower(s)) {
+		f = strings.TrimPrefix(f, "@")
+		if !domainRE.MatchString(f) || len(f) > 253 {
+			return nil, fmt.Errorf("%q is not a domain name such as example.com.", f)
+		}
+		if !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	if len(out) > 50 {
+		return nil, fmt.Errorf("List at most 50 domains.")
+	}
+	return out, nil
+}
+
+func checkDomains(s string) (string, error) {
+	list, err := ParseDomains(s)
+	return strings.Join(list, ", "), err
 }

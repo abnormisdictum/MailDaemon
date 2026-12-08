@@ -343,6 +343,12 @@ func (s *Server) passkeyLogin(w http.ResponseWriter, r *http.Request) error {
 		if u.Disabled || u.TenantDisabled {
 			return forbidden("This account is disabled. Contact your administrator.")
 		}
+		if sso, err := s.requiresSSO(tx, u); err != nil || sso {
+			if err == nil {
+				err = errSSORequired
+			}
+			return err
+		}
 		if err := s.audit(tx, r, u, u.TenantID, "auth.login", "With a passkey"); err != nil {
 			return err
 		}

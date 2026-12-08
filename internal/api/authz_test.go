@@ -53,6 +53,7 @@ func apiRoutes(t *testing.T) []route {
 var publicRoutes = map[string]bool{
 	"GET /bootstrap": true, "POST /setup": true, "POST /auth/login": true, "POST /auth/logout": true,
 	"POST /auth/mfa": true, "POST /auth/passkey/options": true, "POST /auth/passkey": true,
+	"POST /auth/oidc/start": true, "GET /auth/oidc/callback": true,
 }
 
 func (r route) key() string { return r.method + " " + r.path }

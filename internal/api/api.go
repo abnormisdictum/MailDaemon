@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/auth"
 	"github.com/abnormisdictum/maildaemon/internal/embedder"
 	"github.com/abnormisdictum/maildaemon/internal/mailsync"
+	"github.com/abnormisdictum/maildaemon/internal/oidc"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 	"github.com/abnormisdictum/maildaemon/internal/tagger"
@@ -49,6 +51,14 @@ type Server struct {
 
 	mfaSteps   ttlStore[mfaStep]   // sign-ins waiting for a second factor
 	challenges ttlStore[challenge] // passkey challenges
+
+	proxyMu     sync.Mutex
+	proxyNets   []*net.IPNet // trusted reverse proxies
+	proxyLoaded time.Time
+
+	oidcCache         oidc.Cache
+	oidcFlows         ttlStore[oidcFlow] // single sign-ins waiting for the provider
+	oidcAllowLoopback bool               // tests only
 
 	setupMu    sync.Mutex
 	setupToken string // empty once setup is complete
@@ -136,6 +146,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/mfa", s.handle(s.loginMFA))
 	mux.HandleFunc("POST /api/v1/auth/passkey/options", s.handle(s.passkeyLoginOptions))
 	mux.HandleFunc("POST /api/v1/auth/passkey", s.handle(s.passkeyLogin))
+	mux.HandleFunc("POST /api/v1/auth/oidc/start", s.handle(s.oidcStart))
+	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handle(s.oidcCallback))
 
 	// Every signed-in user.
 	mux.HandleFunc("GET /api/v1/me", s.authed(pendingPassword, s.me))
@@ -214,6 +226,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/settings", s.authed(tenantAdmin, s.tenantSettings))
 	mux.HandleFunc("PUT /api/v1/admin/settings", s.authed(tenantAdmin, s.putTenantSettings))
 	mux.HandleFunc("GET /api/v1/admin/audit", s.authed(tenantAdmin, s.tenantAudit))
+	mux.HandleFunc("GET /api/v1/admin/oidc", s.authed(tenantAdmin, s.oidcInfo))
+	mux.HandleFunc("POST /api/v1/admin/oidc/test", s.authed(tenantAdmin, s.slow(time.Minute, s.oidcTest)))
 
 	// Platform admins.
 	mux.HandleFunc("GET /api/v1/platform/tenants", s.authed(platformAdmin, s.listTenants))
@@ -233,7 +247,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.Handle("/", s.web)
 
-	return s.logAndRecover(securityHeaders(sameOrigin(mux)))
+	return s.realClient(s.logAndRecover(securityHeaders(sameOrigin(mux))))
 }
 
 // audit records an event; tenantID "" records a platform event.

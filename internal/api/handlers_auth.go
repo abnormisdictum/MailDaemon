@@ -16,8 +16,12 @@ import (
 
 func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) error {
 	var name string
+	var sso bool
 	if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) (err error) {
-		name, err = s.settings.Str(tx, settings.Platform, "", "instance.name")
+		if name, err = s.settings.Str(tx, settings.Platform, "", "instance.name"); err != nil {
+			return err
+		}
+		sso, err = s.ssoAvailable(tx)
 		return err
 	}); err != nil {
 		return err
@@ -25,6 +29,7 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) error {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"setup_required": s.setupRequired(),
 		"instance_name":  name,
+		"sso":            sso, // some organization offers single sign-on
 	})
 	return nil
 }
@@ -64,6 +69,12 @@ func (s *Server) newPasswordHash(ctx context.Context, field, password string) (s
 // startSession creates a session for u and sets the cookie. It must run in
 // system scope or in u's tenant scope.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, tx *store.Tx, u *store.User) error {
+	return s.startSessionSSO(w, r, tx, u, false)
+}
+
+// startSessionSSO starts a session; sso marks one started through the
+// organization's identity provider.
+func (s *Server) startSessionSSO(w http.ResponseWriter, r *http.Request, tx *store.Tx, u *store.User, sso bool) error {
 	hours, err := s.settings.Int(tx, settings.Platform, "", "auth.session_hours")
 	if err != nil {
 		return err
@@ -77,20 +88,20 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, tx *store.
 	if len(ua) > 300 {
 		ua = ua[:300]
 	}
-	sess := store.Session{UserID: u.ID, TenantID: u.TenantID, IP: clientIP(r), UserAgent: ua, ExpiresAt: expires}
+	sess := store.Session{UserID: u.ID, TenantID: u.TenantID, IP: clientIP(r), UserAgent: ua, ExpiresAt: expires, SSO: sso}
 	if err := tx.CreateSession(&sess, hash); err != nil {
 		return err
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: token, Path: "/", Expires: expires, MaxAge: hours * 3600,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteStrictMode,
 	})
 	return nil
 }
 
 func clearCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
+		HttpOnly: true, Secure: isHTTPS(r), SameSite: http.SameSiteStrictMode})
 }
 
 // ---- setup ----
@@ -205,6 +216,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		}
 		if u.Disabled || u.TenantDisabled {
 			return forbidden("This account is disabled. Contact your administrator.")
+		}
+		if sso, err := s.requiresSSO(tx, u); err != nil || sso {
+			if err == nil {
+				err = errSSORequired
+			}
+			return err
 		}
 		if u.HasMFA() {
 			second = u

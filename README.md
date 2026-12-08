@@ -45,6 +45,22 @@ Requires Docker Compose 2.23.1 or newer. The app listens on port 5141 on all
 interfaces, so it is reachable from the LAN. Put a TLS reverse proxy in front
 of it before exposing it beyond the LAN.
 
+**Behind a reverse proxy**, set two things in *System settings*:
+- *Public address*: the address users open, such as
+  `https://mail.example.com`. Passkeys and the single sign-on redirect URL
+  use it.
+- *Trusted reverse proxies*: the proxy's address or network, such as
+  `172.18.0.0/16` for a proxy in the same Docker network. For requests from
+  these addresses only, MailDaemon takes the client's address from
+  `X-Forwarded-For` (reading from the right, skipping trusted proxies) and
+  HTTPS from `X-Forwarded-Proto`. Sign-in limits and the activity log then
+  see each real client instead of one shared proxy address, and cookies are
+  marked Secure. Configure the proxy to set these headers (nginx:
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and
+  `proxy_set_header X-Forwarded-Proto $scheme;`; Caddy and Traefik do it by
+  default). Never list addresses you do not control: a trusted address can
+  claim to be any client.
+
 The database init step runs only on the first start with an empty volume. If
 it failed, for example because a password was missing, fix `.env` and recreate
 the volume: `docker compose down -v && docker compose up -d`. This deletes all
@@ -67,10 +83,10 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 
 | Area | Endpoints | Who |
 |---|---|---|
-| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/logout` | Anyone |
+| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/oidc/start`, `GET /auth/oidc/callback`, `POST /auth/logout` | Anyone |
 | Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…`, `POST /me/context` | Signed-in users |
 | Two-factor | `GET /me/security`, `/me/totp…`, `POST /me/recovery-codes`, `/me/passkeys…` | Signed-in users |
-| Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit` | Organization administrators |
+| Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit`, `/admin/oidc…` | Organization administrators |
 | Platform | `/platform/tenants…` (incl. `/membership`), `/platform/settings…`, `/platform/audit` | Platform administrators |
 | AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft`, `POST/DELETE /ai/proposals/{id}` | Users whose organization allows AI |
 | Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes…`, `/mail/messages…` (incl. `PATCH`, `DELETE ?from=maildaemon\|server`, `/move`, `/html`, `/bulk`), `/mail/tags`, `/mail/rules…`, `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
@@ -86,9 +102,10 @@ Security measures:
 - Sign-in: rate-limited per IP address (per /64 network for IPv6) and per
   email, with optional two-factor authentication (see below). Anonymous
   requests that make the server keep state (passkey challenges) are
-  rate-limited too. Behind a reverse proxy every client has the proxy's
-  address, so the per-address limit is shared by all users.
-- Authorization: only setup, sign-in and sign-out are public. Every other
+  rate-limited too. Behind a reverse proxy, list it under *Trusted reverse
+  proxies*, or every client has the proxy's address and shares its limit.
+- Authorization: only setup, sign-in (password, second factor, passkey and
+  single sign-on) and sign-out are public. Every other
   route needs a session and, for administration, the right role; mail routes
   run under the user's own row-level security scope. A test reads the route
   table from the source and checks every route without a session, with the
@@ -130,6 +147,68 @@ nothing else until they have added an authenticator app or a passkey.
 Removing a second factor asks for the password, and the last one cannot be
 removed while it is required. An organization administrator can reset a
 user's second factors after a lost phone (*Users → Reset two-factor*).
+
+## Single sign-on (OIDC)
+
+Each organization can let its users sign in with its own OpenID Connect
+identity provider, such as Microsoft Entra ID, Google Workspace, Okta,
+Keycloak or Authentik.
+
+**Setting it up (organization administrator, *Settings → Single sign-on*):**
+1. At the provider, register MailDaemon as a web application (a confidential
+   client) with the redirect URL shown on the settings page, such as
+   `https://mail.example.com/api/v1/auth/oidc/callback`, and the scopes
+   `openid email profile`.
+2. Enter the *Issuer URL*, *Client ID* and *Client secret*, and press *Check
+   provider*.
+3. Enter your *Email domains* and turn on *Sign in through our identity
+   provider*.
+
+Options:
+- *Create accounts on first sign-in*: people in your domains get a member
+  account the first time they sign in. Off, an administrator adds each user
+  first.
+- *Members must sign in through the provider*: members can no longer use a
+  password or passkey. Administrators always can, so a broken provider cannot
+  lock the organization out.
+
+**Signing in.** The sign-in page shows *Sign in with single sign-on* when an
+organization offers it. The user enters their email address and is sent to
+their organization's provider: the organization of their existing account
+first, otherwise the organization whose email domains include the address.
+A domain can belong to one organization only, and another organization
+claiming a domain cannot capture the sign-in of an existing user.
+
+**How accounts are matched:**
+- The provider's account (issuer and subject) is linked to the MailDaemon
+  user at the first sign-in, and from then on identifies them, even if
+  their email address changes at the provider.
+- The first sign-in links by email address only if the provider says the
+  address is verified, or if it is in one of the organization's domains, and
+  never if the provider says it is unverified.
+- An account already linked to one provider account cannot be taken over by
+  another provider account with the same address.
+- Platform administrators never sign in through an organization's provider.
+
+**Security:**
+- Authorization code flow with PKCE (S256), a random state bound to the
+  browser by a cookie, and a nonce. A state works once, for 10 minutes.
+- ID tokens are verified with the provider's published keys (RS256, RS384,
+  RS512, PS256, PS384, PS512, ES256, ES384 or ES512; never `none` or HMAC),
+  and their issuer, audience, expiry and nonce are checked. Keys are reloaded
+  when the provider rotates them.
+- Providers must use `https://` at public addresses. *System settings →
+  Single sign-on → Allow identity providers on private networks* allows
+  private addresses and plain `http://` there (for a provider on your LAN).
+  Loopback and link-local addresses are always refused, so an organization
+  administrator cannot point MailDaemon at its own host.
+- After single sign-on, two-factor sign-in is the provider's job: an
+  two-factor requirement (the platform's or the organization's) applies to
+  password and passkey sign-ins.
+- Every single sign-on, failed or not, is in the organization's activity log
+  with the reason. The sign-in page shows only fixed messages.
+- A platform administrator can turn single sign-on off for every
+  organization (*Let organizations use single sign-on*).
 
 ## Platform administrators in organizations
 
@@ -511,7 +590,8 @@ go test -race ./...
 go run ./cmd/maildaemon
 ```
 
-The server is layered: `store` (SQL and row-level security), `actions` (every
+The server is layered: `store` (SQL and row-level security), `oidc` (single
+sign-on, standard library only), `actions` (every
 change to a message, used alike by the API, rules and the AI), `rules`,
 `tagger`, `mailsync` (IMAP/POP3 sync and folder changes), `ai`, and `api`
 (HTTP). The web UI is plain JavaScript modules without a build step:

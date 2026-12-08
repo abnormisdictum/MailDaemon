@@ -179,6 +179,7 @@ func (s *Server) platformSettings(w http.ResponseWriter, r *http.Request) error 
 }
 
 func (s *Server) putPlatformSettings(w http.ResponseWriter, r *http.Request) error {
+	defer s.forgetTrustedProxies()
 	return s.putSettings(w, r, store.SystemScope(), settings.Platform, "")
 }
 

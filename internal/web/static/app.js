@@ -5,7 +5,7 @@ import {
 } from "./lib.js";
 import { mailView } from "./mail/index.js";
 import { aiSettingsCard } from "./mail/ai.js";
-import { icon, popover } from "./ui.js";
+import { icon, iconButton, popover } from "./ui.js";
 import { securityCard, mfaLoginStep, passkeySignIn } from "./security.js";
 
 // me is the effective user: for a platform administrator working in an
@@ -225,6 +225,8 @@ async function switchContext(tenantID, path) {
 async function signOut() {
   try { await api("POST", "/auth/logout"); } catch { /* signed out locally either way */ }
   state.me = null;
+  // The sign-in page may offer more now, such as single sign-on.
+  try { state.boot = await api("GET", "/bootstrap"); } catch { /* keep the old one */ }
   navigate("/login", true);
 }
 
@@ -329,10 +331,52 @@ function loginView() {
           finally { e.target.disabled = false; }
         } }, "Sign in with a passkey"), result)
       : null;
-    body.replaceChildren(h("h1", null, "Sign in"), h("p", { class: "lead" }, `Sign in to ${state.boot.instance_name}.`), form, passkey);
+    const sso = state.boot.sso
+      ? h("div", { class: "or" }, passkey ? null : h("span", null, "or"),
+        h("button", { type: "button", class: "block", onclick: () => ssoStep(form.elements.email.value) }, "Sign in with single sign-on"))
+      : null;
+    body.replaceChildren(...[h("h1", null, "Sign in"), h("p", { class: "lead" }, `Sign in to ${state.boot.instance_name}.`),
+      ssoNotice(), form, passkey, sso].filter(Boolean));
+  }
+
+  // ssoStep asks for the email address, then hands over to the
+  // organization's identity provider.
+  function ssoStep(email) {
+    const form = h("form", null,
+      formError(),
+      field({ label: "Work email", name: "email", type: "email", required: true, value: email, autocomplete: "username",
+        help: "You are sent to your organization's sign-in page." }),
+      h("button", { type: "submit", class: "primary block", "data-busy": "Opening your sign-in page…" }, "Continue"),
+      h("div", { class: "or" }, h("button", { type: "button", class: "block ghost", onclick: passwordStep }, "Sign in with a password instead")));
+    bindForm(form, async (v) => {
+      const r = await api("POST", "/auth/oidc/start", { email: v.email });
+      location.assign(r.redirect_url);
+      await new Promise(() => {}); // keep the button busy while the page changes
+    });
+    body.replaceChildren(h("h1", null, "Single sign-on"), h("p", { class: "lead" }, "Sign in with your organization's account."), form);
+    setTimeout(() => form.elements.email.focus(), 0);
   }
   passwordStep();
   return authLayout(body);
+}
+
+// The sign-in page shows why a single sign-on failed. Only known codes are
+// shown, never text from the address bar.
+const SSO_ERRORS = {
+  expired: "The single sign-on took too long or was started in another browser. Try again.",
+  denied: "The sign-in was cancelled at your organization's sign-in page.",
+  unverified: "Your organization's sign-in did not confirm your email address. Ask your administrator.",
+  no_email: "Your organization's sign-in sent no email address. Ask your administrator.",
+  no_account: "There is no account for you here yet, or it is linked to another sign-in. Ask your administrator.",
+  disabled: "This account is disabled. Contact your administrator.",
+  failed: "Single sign-on failed. Try again, or ask your administrator to check the activity log.",
+};
+
+function ssoNotice() {
+  const code = new URLSearchParams(location.search).get("sso_error");
+  if (!code) return null;
+  history.replaceState(null, "", "/login");
+  return h("div", { class: "form-error", role: "alert" }, SSO_ERRORS[code] || SSO_ERRORS.failed);
 }
 
 function passwordForm({ submitLabel, onDone }) {
@@ -453,7 +497,8 @@ async function accountView(main) {
         { label: "Device", cell: (s) => h("div", null, h("div", { class: "cell-main" }, describeAgent(s.user_agent)),
             h("div", { class: "cell-sub" }, s.ip || "unknown address")) },
         { label: "Signed in", cell: (s) => fmtDateTime(s.created_at) },
-        { label: "Last active", cell: (s) => s.current ? badge("This device", "accent") : fmtAgo(s.last_seen_at) },
+        { label: "Last active", cell: (s) => [s.current ? badge("This device", "accent") : fmtAgo(s.last_seen_at),
+          s.sso ? [" ", badge("Single sign-on")] : null] },
         { label: "", className: "actions", cell: (s) => s.current ? null :
             h("button", { class: "small danger", onclick: async () => {
               await api("DELETE", `/me/sessions/${s.id}`);
@@ -782,6 +827,7 @@ async function settingsForm(main, path, { onSaved } = {}) {
     const card = h("section", { class: "card settings-group" }, h("h2", null, g),
       defs.filter((d) => d.group === g).map(control));
     if (defs.some((d) => d.key === "ai.localai_url") && g === "AI") card.append(localAITest(form));
+    if (defs.some((d) => d.key === "oidc.issuer") && g === "Single sign-on (OIDC)") card.append(oidcPanel(form));
     return card;
   }), h("div", { class: "form-actions start mt" }, h("button", { type: "submit", class: "primary" }, "Save settings")));
 
@@ -803,6 +849,39 @@ async function settingsForm(main, path, { onSaved } = {}) {
     await settingsForm(main, path, { onSaved });
   });
   main.append(form);
+}
+
+// oidcPanel shows the redirect URL to register at the identity provider
+// and checks the provider's issuer.
+function oidcPanel(form) {
+  const redirect = h("code", { class: "redirect-url" }, "…");
+  const result = h("p", { class: "result", role: "status" });
+  const copy = iconButton("content-copy", "Copy the redirect URL", () =>
+    navigator.clipboard?.writeText(redirect.textContent).then(() => toast("Redirect URL copied.")), { cls: "small" });
+  api("GET", "/admin/oidc").then((r) => {
+    redirect.textContent = r.redirect_url;
+    if (!r.allowed) { result.className = "result bad"; result.textContent = "The platform administrator does not allow organizations to use single sign-on."; }
+  }).catch((err) => { result.textContent = err.message; });
+  const btn = h("button", { type: "button", onclick: async () => {
+    btn.disabled = true;
+    result.className = "result muted";
+    result.textContent = "Checking the provider…";
+    try {
+      const r = await api("POST", "/admin/oidc/test", { issuer: form.elements["oidc.issuer"].value });
+      result.className = "result " + (r.ok ? "ok" : "bad");
+      result.textContent = r.detail;
+    } catch (err) {
+      result.className = "result bad";
+      result.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  } }, "Check provider");
+  return h("div", { class: "oidc-panel" },
+    h("p", { class: "small" }, "Redirect URL to register at the provider:"),
+    h("div", { class: "toolbar" }, redirect, copy),
+    h("p", { class: "muted small" }, "Scopes: openid, email and profile. Sign-in uses the authorization code flow with PKCE. If MailDaemon runs behind a reverse proxy, set Public address in the system settings first, so this URL is right."),
+    h("div", { class: "toolbar mt" }, btn), result);
 }
 
 function localAITest(form) {
@@ -905,6 +984,8 @@ const ACTION_LABEL = {
   "setup.completed": "Completed setup",
   "auth.login": "Signed in",
   "auth.login_failed": "Failed sign-in",
+  "auth.sso_failed": "Failed single sign-on",
+  "user.sso_linked": "Linked a single sign-on account",
   "auth.mfa_failed": "Failed two-factor check",
   "user.mfa_added": "Turned on two-factor",
   "user.mfa_removed": "Removed a two-factor method",

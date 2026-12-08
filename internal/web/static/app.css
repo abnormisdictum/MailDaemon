@@ -856,3 +856,10 @@ input.switch:checked::after { left: 16px; }
 .remote-banner .grow { flex: 1; }
 .badge.att { display: inline-flex; align-items: center; gap: 0.3rem; }
 @media (max-width: 760px) { .rule-row, .rule-row:has(> :nth-child(3):last-child) { grid-template-columns: 1fr auto; } }
+
+/* ---- single sign-on ---- */
+
+.oidc-panel { border-top: 1px solid var(--border); padding-top: 1rem; }
+.oidc-panel p { margin: 0 0 0.4rem; }
+.redirect-url { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; background: var(--surface-2);
+  padding: 0.35rem 0.6rem; border-radius: 6px; overflow-wrap: anywhere; }

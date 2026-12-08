@@ -94,13 +94,118 @@ func (s *Server) logAndRecover(next http.Handler) http.Handler {
 	})
 }
 
-// clientIP returns the peer address. Proxy headers are not trusted yet.
-func clientIP(r *http.Request) string {
+// peerIP is the address the connection comes from.
+func peerIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// requester is who a request comes from, after trusted proxies.
+type requester struct {
+	ip    string
+	https bool
+}
+
+type clientKey struct{}
+
+// clientIP returns the client's address: the peer's, or, for requests from
+// a trusted reverse proxy, the one the proxy reports.
+func clientIP(r *http.Request) string {
+	if c, ok := r.Context().Value(clientKey{}).(requester); ok {
+		return c.ip
+	}
+	return peerIP(r)
+}
+
+// isHTTPS reports whether the client reached MailDaemon over HTTPS, directly
+// or through a trusted reverse proxy.
+func isHTTPS(r *http.Request) bool {
+	if c, ok := r.Context().Value(clientKey{}).(requester); ok {
+		return c.https
+	}
+	return r.TLS != nil
+}
+
+const proxyCacheTTL = 30 * time.Second
+
+// trustedProxies returns the parsed Trusted reverse proxies setting, read
+// at most every 30 seconds (and right after the setting is saved).
+func (s *Server) trustedProxies(ctx context.Context) []*net.IPNet {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if time.Since(s.proxyLoaded) < proxyCacheTTL {
+		return s.proxyNets
+	}
+	var raw string
+	err := s.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		raw, err = s.settings.Str(tx, settings.Platform, "", "network.trusted_proxies")
+		return err
+	})
+	if err != nil {
+		s.log.Warn("cannot read the trusted proxies; keeping the previous list", "err", err)
+		return s.proxyNets
+	}
+	nets, err := settings.ParseCIDRs(raw)
+	if err != nil {
+		s.log.Warn("invalid trusted proxies setting", "err", err)
+		nets = nil
+	}
+	s.proxyNets, s.proxyLoaded = nets, time.Now()
+	return nets
+}
+
+// forgetTrustedProxies makes the next request read the setting again.
+func (s *Server) forgetTrustedProxies() {
+	s.proxyMu.Lock()
+	s.proxyLoaded = time.Time{}
+	s.proxyMu.Unlock()
+}
+
+func inNets(ip net.IP, nets []*net.IPNet) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// realClient works out who a request comes from. Only when the connection
+// comes from a trusted proxy are X-Forwarded-For and X-Forwarded-Proto
+// used. X-Forwarded-For is read from the right: each proxy appends the
+// address it received the request from, so the first address that is not a
+// trusted proxy is the client. Addresses further left were written by the
+// client itself and are ignored.
+func (s *Server) realClient(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := requester{ip: peerIP(r), https: r.TLS != nil}
+		if peer := net.ParseIP(c.ip); peer != nil {
+			if nets := s.trustedProxies(r.Context()); len(nets) > 0 && inNets(peer, nets) {
+				var hops []string
+				for _, v := range r.Header.Values("X-Forwarded-For") {
+					hops = append(hops, strings.Split(v, ",")...)
+				}
+				for i := len(hops) - 1; i >= 0; i-- {
+					ip := net.ParseIP(strings.Trim(strings.TrimSpace(hops[i]), "[]"))
+					if ip == nil {
+						break
+					}
+					c.ip = ip.String()
+					if !inNets(ip, nets) {
+						break
+					}
+				}
+				if protos := r.Header.Values("X-Forwarded-Proto"); len(protos) > 0 {
+					list := strings.Split(protos[len(protos)-1], ",")
+					c.https = strings.EqualFold(strings.TrimSpace(list[len(list)-1]), "https")
+				}
+			}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), clientKey{}, c)))
+	})
 }
 
 // limitIP is the address that rate limits count against: the peer address,
@@ -181,7 +286,8 @@ func (s *Server) loadPrincipal(r *http.Request) (*principal, error) {
 		if p.MFAPolicy, err = s.mfaPolicy(tx, &p); err != nil {
 			return err
 		}
-		p.MFARequired = p.MFAPolicy && !user.HasMFA()
+		// After single sign-on, two-factor sign-in is the provider's job.
+		p.MFARequired = p.MFAPolicy && !user.HasMFA() && !sess.SSO
 		return tx.TouchSession(sess.ID)
 	})
 	if errors.Is(err, store.ErrNotFound) {

@@ -8,6 +8,7 @@ run:  npm pack @mdi/js && tar xzf mdi-js-*.tgz && python3 tools/mdi-icons.py pac
 import re, sys
 
 NAMES = """
+content-copy
 account-circle account-cog-outline account-multiple-outline account-outline alert-circle-outline
 alert-octagon-outline archive-outline arrow-down arrow-left arrow-up attachment cancel check check-all
 chevron-double-down chevron-double-up chevron-down chevron-left chevron-right close cog-outline creation
