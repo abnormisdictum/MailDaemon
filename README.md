@@ -83,7 +83,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 
 | Area | Endpoints | Who |
 |---|---|---|
-| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/oidc/start`, `GET /auth/oidc/callback`, `POST /auth/logout` | Anyone |
+| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/oidc/start`, `GET /auth/oidc/callback`, `POST /auth/oidc/app`, `POST /auth/logout` | Anyone |
 | Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…`, `POST /me/context` | Signed-in users |
 | Two-factor | `GET /me/security`, `/me/totp…`, `POST /me/recovery-codes`, `/me/passkeys…` | Signed-in users |
 | Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit`, `/admin/oidc…` | Organization administrators |
@@ -91,6 +91,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft`, `POST/DELETE /ai/proposals/{id}` | Users whose organization allows AI |
 | Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes…`, `/mail/messages…` (incl. `PATCH`, `DELETE ?from=maildaemon\|server`, `/move`, `/html`, `/bulk`), `/mail/tags`, `/mail/rules…`, `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
 | Preferences | `GET/PUT /me/prefs` (automatic tagging, what the AI may read) | Signed-in users |
+| Phone notifications | `GET /me/push`, `POST /me/push/devices`, `PUT/DELETE /me/push/devices/{id}`, `POST /me/push/devices/{id}/test` | Signed-in users, for their own phones |
 
 Security measures:
 
@@ -209,6 +210,127 @@ claiming a domain cannot capture the sign-in of an existing user.
   with the reason. The sign-in page shows only fixed messages.
 - A platform administrator can turn single sign-on off for every
   organization (*Let organizations use single sign-on*).
+
+## Android app
+
+`android/` holds a native companion app (Kotlin, Jetpack Compose, Android 8
+or newer) that uses the same REST API as the web interface. It covers daily
+mail work:
+
+- Sign-in with a password, an authenticator or recovery code, or single
+  sign-on. Accounts that must first change their password or set up
+  two-factor sign-in are sent to the web app. Passkeys work in the web app
+  only.
+- The folder drawer with every account, its folders (create, rename and
+  delete by long press, check for new mail) and tags.
+- The message list, grouped into starred, important, other and low
+  importance, with search, filters, sorting, pull to refresh, and long press
+  for multi-select with bulk actions (read, star, importance, tags, move,
+  delete here or also on the server), as in the web app.
+- Reading: the server's sanitized HTML in a WebView with scripts off that
+  can only reach the MailDaemon server (remote images only on request,
+  through the server's proxy); links open in the browser. Attachments open
+  in other apps or are saved.
+- Writing, replying and forwarding with attachments, and an AI draft.
+- Ask AI, with proposals to apply or cancel; AI summaries; rules, with
+  preview and run; notification and automatic-tagging settings.
+
+Mail accounts, security and administration stay in the web app.
+
+The app keeps its session cookie encrypted with a key in the Android
+Keystore and excludes its data from backups. It requires `https://` unless
+the user explicitly allows unencrypted connections for a server on their own
+network. App sessions (the app sends `X-MailDaemon-App`) last *System
+settings → Security → App session lifetime* (30 days by default); users end
+them under *Account → Signed-in devices*.
+
+Single sign-on from the app uses the browser: the app sends a hash of a
+one-time secret with `POST /auth/oidc/start`, the identity provider sends the
+browser back to MailDaemon, which redirects to `maildaemon://sso` with a
+single-use code valid for 2 minutes. The app exchanges the code and the
+secret for a session with `POST /auth/oidc/app`; another app that catches
+the redirect has the code but not the secret.
+
+### Building the APK
+
+The `android` workflow lints, runs the unit tests and builds a debug and a
+release APK on every change under `android/`. The APKs and their SHA-256
+sums are kept as the run's artifact for 30 days, and attached to the GitHub
+release for `v*` tags. To sign release builds, add these repository secrets
+(without them the release APK is unsigned and the debug APK is the one to
+install):
+
+| Secret | Value |
+|---|---|
+| `MD_KEYSTORE_BASE64` | The keystore, as `base64 -w0 release.jks` |
+| `MD_KEYSTORE_PASSWORD` | Its password |
+| `MD_KEY_ALIAS` | The key's alias |
+| `MD_KEY_PASSWORD` | The key's password |
+
+```sh
+keytool -genkeypair -v -keystore release.jks -keyalg RSA -keysize 4096 -validity 10000 -alias maildaemon
+```
+
+Locally, with the Android SDK: `cd android && ./gradlew assembleDebug`, or
+put `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in
+`android/keystore.properties` (ignored by git) for signed release builds.
+
+## Phone notifications (UnifiedPush)
+
+The server notifies the Android app of new mail through
+[UnifiedPush](https://unifiedpush.org): a distributor app on the phone, such
+as [ntfy](https://ntfy.sh), keeps one connection to a push gateway, and
+MailDaemon posts notifications to the gateway. There is no Google service in
+between.
+
+Push notifications are an organization setting. An organization
+administrator turns on *Push notifications (UnifiedPush) → Send phone
+notifications* in the organization's settings and lists the gateways the
+organization's phones may use under *Allowed push gateways*, for example
+`https://ntfy.example.com`. MailDaemon sends notifications only to endpoints
+under those addresses, so it cannot be made to post to arbitrary hosts.
+
+With ntfy:
+
+1. Run ntfy (or use `https://ntfy.sh`) and list it as an allowed gateway.
+   If the server uses access control (`auth-default-access: deny-all`),
+   let anyone write to UnifiedPush topics, which start with `up`, and nothing
+   else:
+
+   ```yaml
+   auth-access:
+     - "*:up*:write-only"
+   ```
+
+2. Install the ntfy app on the phone and point it at the same server
+   (*Settings → Default server*).
+3. In MailDaemon on the phone, *Settings → New mail notifications*. The app
+   asks Android for permission to notify, ntfy registers an endpoint, and
+   the app registers it with MailDaemon. *Send a test notification* checks
+   the whole path.
+
+A gateway on your own network (a private address, or plain `http://`) also
+needs *System settings → Push notifications → Allow push gateways on
+private networks*, set by a platform administrator. Loopback and link-local
+addresses are always refused.
+
+How it is protected:
+
+- Notifications are encrypted for the phone (Web Push, RFC 8291) with keys
+  the phone created, so the gateway sees only ciphertext. The app ignores
+  anything that was not encrypted for it.
+- Every request is signed with the server's VAPID key (RFC 8292), which the
+  server creates once and keeps encrypted; distributors that check VAPID
+  accept only MailDaemon's notifications on the endpoint.
+- A notification holds at most five messages' senders and subjects, and the
+  account name; opening it opens the message in the app. Users can limit
+  notifications to starred and important mail.
+- Endpoints the gateway reports as gone (404 or 410) are removed. Signing
+  out removes the phone; registering and removing phones is in the activity
+  log.
+
+Each user's phones are listed under *Account → Phone notifications* in the
+web app, where they can be tested or removed.
 
 ## Platform administrators in organizations
 
@@ -604,7 +726,13 @@ change to a message, used alike by the API, rules and the AI), `rules`,
 (HTTP). The web UI is plain JavaScript modules without a build step:
 `lib.js` (DOM, API, forms), `ui.js` (icons, popovers, menus, splitters) and
 `mail/` (one module per pane or dialog: `sidebar`, `list`, `reader`,
-`compose`, `accounts`, `ai`, `rules`, `actions`).
+`compose`, `accounts`, `ai`, `rules`, `actions`). `push` sends phone
+notifications (Web Push encryption and VAPID, standard library only).
+
+The Android app (`android/`) is a single module: `data` (API client and
+models), `push` (UnifiedPush receiver and notifications), `ui` (Compose
+screens) and `util`. `./gradlew lintDebug testDebugUnitTest assembleDebug`
+builds and checks it.
 
 Icons are [Material Design Icons](https://pictogrammers.com/library/mdi/)
 by Pictogrammers, under the Apache License 2.0. Only the icons in use are
