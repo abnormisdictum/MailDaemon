@@ -65,6 +65,10 @@ function place(el, anchor, { side = "bottom", align = "start" } = {}) {
   el.style.top = Math.max(m, Math.min(y, vh - ht - m)) + "px";
 }
 
+// On phones, popovers and menus are bottom sheets: easy to reach with a
+// thumb, and never cut off at the edge of a small screen.
+export const narrow = () => matchMedia("(max-width: 760px)").matches;
+
 const FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex='-1'])";
 
 // popover opens a panel anchored to an element or a point {x, y}. build
@@ -72,16 +76,20 @@ const FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]), select
 // on Escape, on a click outside and when the window is resized.
 export function popover(anchor, build, { side, align, cls = "", label, role = "dialog", onClose } = {}) {
   closePopover();
-  const el = h("div", { class: ("popover " + cls).trim(), role, "aria-label": label || null, tabindex: "-1" });
+  const sheet = narrow();
+  const el = h("div", { class: ("popover " + cls + (sheet ? " sheet" : "")).trim(), role, "aria-label": label || null, tabindex: "-1" });
+  const backdrop = sheet ? h("div", { class: "sheet-backdrop", "aria-hidden": "true" }) : null;
   const returnFocus = document.activeElement;
+  const width = innerWidth;
   let done = false;
   const close = () => {
     if (done) return;
     done = true;
     el.remove();
+    backdrop?.remove();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("keydown", keys, true);
-    window.removeEventListener("resize", close);
+    window.removeEventListener("resize", resized);
     if (current && current.el === el) current = null;
     if (returnFocus && returnFocus.isConnected && el.contains(document.activeElement || el)) returnFocus.focus();
     else if (returnFocus && returnFocus.isConnected && !document.querySelector("dialog[open]")) returnFocus.focus({ preventScroll: true });
@@ -89,13 +97,18 @@ export function popover(anchor, build, { side, align, cls = "", label, role = "d
   };
   const replace = (next) => {
     el.replaceChildren(next(close, replace));
-    place(el, anchor, { side, align });
+    if (!sheet) place(el, anchor, { side, align });
     focusFirst();
   };
+  // On touch screens, focusing a text field would open the keyboard
+  // unasked: focus the sheet itself instead.
   const focusFirst = () => {
-    const f = el.querySelector("[autofocus]") || el.querySelector(FOCUSABLE);
+    const f = sheet ? null : el.querySelector("[autofocus]") || el.querySelector(FOCUSABLE);
     (f || el).focus({ preventScroll: true });
   };
+  // The on-screen keyboard resizes the window; only a new width (turning
+  // the phone, resizing a desktop window) moves the anchor.
+  const resized = () => { if (innerWidth !== width) close(); };
   const outside = (e) => {
     if (!el.contains(e.target) && !(anchor instanceof Element && anchor.contains(e.target))) close();
   };
@@ -111,12 +124,13 @@ export function popover(anchor, build, { side, align, cls = "", label, role = "d
   };
   // Inside a modal dialog, popovers must live in it to be clickable.
   const host = (anchor instanceof Element && anchor.closest("dialog[open]")) || document.body;
+  if (backdrop) host.append(backdrop);
   host.append(el);
   el.append(build(close, replace));
-  place(el, anchor, { side, align });
+  if (!sheet) place(el, anchor, { side, align });
   document.addEventListener("pointerdown", outside, true);
   document.addEventListener("keydown", keys, true);
-  window.addEventListener("resize", close);
+  window.addEventListener("resize", resized);
   current = { el, close };
   focusFirst();
   return { el, close, replace };
@@ -194,9 +208,60 @@ export function contextMenu(e, items) {
   return menu(at, typeof items === "function" ? items() : items);
 }
 
-// onContext wires a context menu to an element.
-export function onContext(el, items) {
+// The click (and Android's contextmenu) that ends a long press is
+// swallowed page-wide: the long press may have redrawn the element under
+// the finger, so the element that gets the click can be a new one.
+let lastLongPress = 0;
+const afterLongPress = (e) => {
+  if (Date.now() - lastLongPress < 800) { e.preventDefault(); e.stopPropagation(); }
+};
+document.addEventListener("click", afterLongPress, true);
+document.addEventListener("contextmenu", afterLongPress, true);
+document.addEventListener("pointerdown", () => { lastLongPress = 0; }, true); // a new touch is a new action
+
+// onLongPress calls fn(event) when a finger rests on el for half a second
+// without moving.
+export function onLongPress(el, fn) {
+  let timer = 0, start = null;
+  const cancel = () => { clearTimeout(timer); timer = 0; };
+  el.addEventListener("pointerdown", (e) => {
+    // The innermost element with a long press gets it.
+    if (e.pointerType !== "touch" || e.longPressTaken) return;
+    e.longPressTaken = true;
+    start = { x: e.clientX, y: e.clientY };
+    cancel();
+    timer = setTimeout(() => {
+      timer = 0;
+      lastLongPress = Date.now();
+      navigator.vibrate?.(10);
+      fn({ type: "longpress", target: e.target, currentTarget: el, clientX: start.x, clientY: start.y,
+        preventDefault() {}, stopPropagation() {}, shiftKey: false });
+    }, 500);
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (timer && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 10) cancel();
+  });
+  for (const t of ["pointerup", "pointercancel", "pointerleave"]) el.addEventListener(t, cancel);
+  // Android sends contextmenu for a long press, sometimes before our timer:
+  // then that is the long press.
+  el.addEventListener("contextmenu", (e) => {
+    if (!timer) return;
+    cancel();
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    lastLongPress = Date.now();
+    fn({ type: "longpress", target: e.target, currentTarget: el, clientX: e.clientX, clientY: e.clientY,
+      preventDefault() {}, stopPropagation() {}, shiftKey: false });
+  }, true);
+  return el;
+}
+
+// onContext wires a context menu to an element: right-click, the menu
+// key, or a long press on a touch screen (unless touch is false, where a
+// long press must keep selecting text).
+export function onContext(el, items, { touch = true } = {}) {
   el.addEventListener("contextmenu", (e) => contextMenu(e, items));
+  if (touch) onLongPress(el, (e) => menu({ x: e.clientX, y: e.clientY }, typeof items === "function" ? items() : items));
   return el;
 }
 

@@ -3,6 +3,7 @@
 // with the state and the actions that cross panes.
 import { h, api, toast } from "../lib.js";
 import { splitter } from "../ui.js";
+import { folderLabel } from "./util.js";
 import { sidebar } from "./sidebar.js";
 import { messageList } from "./list.js";
 import { reader } from "./reader.js";
@@ -32,14 +33,37 @@ export async function mailView(main) {
   const rules = ruleManager(ctx);
 
   const layout = h("div", { class: "mail" });
-  layout.append(side.el,
-    splitter(layout, "--side-w", "md-side-w", { min: 180, max: 480, initial: 250, label: "Resize the folder pane" }),
+  // On phones the folder pane is a drawer over the list.
+  const backdrop = h("div", { class: "side-backdrop", "aria-hidden": "true", onclick: () => ctx.toggleFolders(false) });
+  layout.append(backdrop, side.el,
+    Object.assign(splitter(layout, "--side-w", "md-side-w", { min: 180, max: 480, initial: 250, label: "Resize the folder pane" }), { className: "splitter split-side" }),
     list.el,
-    splitter(layout, "--list-w", "md-list-w", { min: 280, max: 900, initial: 380, label: "Resize the message list" }),
+    Object.assign(splitter(layout, "--list-w", "md-list-w", { min: 280, max: 900, initial: 380, label: "Resize the message list" }), { className: "splitter split-list" }),
     read.el);
   main.classList.add("wide");
   main.append(layout);
   const report = (e) => toast(e.message, "bad");
+
+  ctx.toggleFolders = (open = !layout.classList.contains("folders-open")) => {
+    layout.classList.toggle("folders-open", open);
+    if (open) side.el.querySelector(".folder.active, .folder")?.focus({ preventScroll: true });
+  };
+  layout.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && layout.classList.contains("folders-open")) ctx.toggleFolders(false);
+  });
+
+  // viewTitle names what the list shows.
+  ctx.viewTitle = () => {
+    const v = st.view;
+    if (v.tag) return `Tag: ${v.tag}`;
+    const box = v.mailbox && ctx.mailbox(v.mailbox);
+    if (box) {
+      const acc = ctx.account(box.account_id);
+      return st.accounts.length > 1 && acc ? `${folderLabel(box)} · ${acc.name}` : folderLabel(box);
+    }
+    const acc = v.account && ctx.account(v.account);
+    return acc ? `All mail · ${acc.name}` : "All mail";
+  };
 
   // ---- loading ----
 
@@ -85,6 +109,7 @@ export async function mailView(main) {
     }
     list.resetSearch();
     list.clearSelection();
+    ctx.toggleFolders(false);
     side.draw();
     list.load().catch(report);
   };

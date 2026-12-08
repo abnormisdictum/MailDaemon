@@ -3,7 +3,7 @@
 // remote content blocked until the user allows it (see bodyView).
 import { h, apiStream, streamText, openDialog, fmtDateTime, toast } from "../lib.js";
 import { renderMarkdown, looksLikeMarkdown } from "../markdown.js";
-import { icon, iconButton, menu, onContext } from "../ui.js";
+import { icon, iconButton, menu, onContext, narrow } from "../ui.js";
 import { importanceIcon } from "./actions.js";
 import { addrs, fmtSize, folderPath, subjectOf, tagChip, aiNote, IMPORTANCE } from "./util.js";
 
@@ -114,6 +114,13 @@ export function reader(ctx) {
         try { doc = frame.contentDocument; win = frame.contentWindow; } catch { return; }
         if (!doc || !doc.documentElement || !doc.body) return;
         let rounds = 0;
+        // Mail laid out for a fixed width (often 600px) is scaled down to
+        // fit a narrow pane, as phone mail apps do, instead of scrolling
+        // sideways.
+        const root0 = doc.documentElement;
+        const avail = frame.clientWidth;
+        const wide = Math.max(root0.scrollWidth, doc.body.scrollWidth);
+        if (wide > avail + 4 && avail > 0) root0.style.zoom = String(Math.max(0.35, avail / wide));
         const fit = () => {
           const root = doc.documentElement;
           const content = Math.max(root.scrollHeight, doc.body.scrollHeight);
@@ -215,25 +222,35 @@ export function reader(ctx) {
     const rootHeaders = (m.headers || []).filter((x) => x.part_path === "");
     const report = (e) => toast(e.message, "bad");
     const imp = IMPORTANCE.find(([v]) => v === m.importance);
-    const summarizeBtn = st.ai.available ? iconButton("creation", "Summarize with AI", (e) => summarize(m, e.currentTarget), { cls: "ghost" }) : null;
+    const summarizeBtn = st.ai.available ? iconButton("creation", "Summarize with AI", (e) => summarize(m, e.currentTarget), { cls: "ghost wide-only" }) : null;
 
     const tools = h("div", { class: "reader-tools", role: "toolbar", "aria-label": "Message actions" },
       iconButton("arrow-left", "Back to the list", () => ctx.closeReader(), { cls: "ghost back" }),
       iconButton("reply", "Reply", () => ctx.reply(m, false), { cls: "ghost" }),
-      iconButton("reply-all", "Reply all", () => ctx.reply(m, true), { cls: "ghost" }),
-      iconButton("share-outline", "Forward", () => ctx.forward(m), { cls: "ghost" }),
+      iconButton("reply-all", "Reply all", () => ctx.reply(m, true), { cls: "ghost wide-only" }),
+      iconButton("share-outline", "Forward", () => ctx.forward(m), { cls: "ghost wide-only" }),
       h("span", { class: "tool-sep", "aria-hidden": "true" }),
       iconButton(m.starred ? "star" : "star-outline", m.starred ? "Remove the star" : "Star", () => a.toggleStar(m),
         { cls: "ghost" + (m.starred ? " starred" : ""), pressed: m.starred }),
-      iconButton(imp[2], `Importance: ${imp[1].toLowerCase()}`, (e) => menu(e.currentTarget, a.importanceItems(target)), { cls: "ghost" }),
+      iconButton(imp[2], `Importance: ${imp[1].toLowerCase()}`, (e) => menu(e.currentTarget, a.importanceItems(target)), { cls: "ghost wide-only" }),
       iconButton("tag-outline", "Tags", (e) => a.tagEditor(e.currentTarget, target), { cls: "ghost" }),
       iconButton("email-mark-as-unread", "Mark as unread", () => a.act(target, { type: "unseen" }).then(() => toast(
-        account?.in_protocol === "imap" && !folder?.local ? "Marked as unread, here and on the server." : "Marked as unread.")).catch(report), { cls: "ghost" }),
-      a.canMove(target) ? iconButton("folder-move-outline", "Move to folder", (e) => menu(e.currentTarget, a.moveItems(target)), { cls: "ghost" }) : null,
+        account?.in_protocol === "imap" && !folder?.local ? "Marked as unread, here and on the server." : "Marked as unread.")).catch(report), { cls: "ghost wide-only" }),
+      a.canMove(target) ? iconButton("folder-move-outline", "Move to folder", (e) => menu(e.currentTarget, a.moveItems(target)), { cls: "ghost wide-only" }) : null,
       iconButton("delete-outline", "Delete", (e) => a.confirmDelete(e.currentTarget, target), { cls: "ghost danger" }),
       h("span", { class: "tool-sep", "aria-hidden": "true" }),
       summarizeBtn,
       iconButton("dots-vertical", "More actions", (e) => menu(e.currentTarget, [
+        // On phones the toolbar shows only the main actions; the rest are here.
+        ...(narrow() ? [
+          { label: "Reply all", icon: "reply-all", action: () => ctx.reply(m, true) },
+          { label: "Forward", icon: "share-outline", action: () => ctx.forward(m) },
+          { label: "Mark as unread", icon: "email-mark-as-unread", action: () => a.act(target, { type: "unseen" }) },
+          { label: "Importance", icon: imp[2], items: () => a.importanceItems(target) },
+          a.canMove(target) ? { label: "Move to", icon: "folder-move-outline", items: () => a.moveItems(target) } : null,
+          summarizeBtn ? { label: "Summarize with AI", icon: "creation", action: () => summarize(m, summarizeBtn) } : null,
+          "-",
+        ] : []),
         st.ai.available ? { label: "Ask AI about this message", icon: "creation", action: () => ctx.ask({ messageId: m.id, subject: m.subject }) } : null,
         { label: `Make a rule for mail from ${m.from_address || "this sender"}`, icon: "lightning-bolt-outline", disabled: !m.from_address,
           action: () => ctx.rules({ seed: { name: `Mail from ${m.from_name || m.from_address}`, account_id: m.account_id,
@@ -270,7 +287,7 @@ export function reader(ctx) {
             p.disposition, p.filename, !p.multipart && fmtSize(p.content_size)].filter(Boolean).join(" · "),
           p.errors?.length ? h("div", { class: "bad-text small" }, p.errors.join("; ")) : null)))))));
     // Right-clicking the message (outside its HTML frame) offers its actions.
-    onContext(article, () => a.messageItems(m, article));
+    onContext(article, () => a.messageItems(m, article), { touch: false });
     el.replaceChildren(tools, article);
     el.scrollTop = 0;
   }

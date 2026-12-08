@@ -168,6 +168,7 @@ function userMenu(anchor) {
       h("div", { class: "user-card" }, icon("account-circle", { size: 40 }),
         h("div", { class: "user-card-text" }, h("div", { class: "cell-main" }, me.name), h("div", { class: "cell-sub" }, me.email),
           h("div", { class: "cell-sub" }, role))),
+      workingIn(close),
       h("div", { class: "menu-sep" }),
       link("account-cog-outline", "Account settings", "/account"),
       link("shield-lock-outline", "Security and two-factor sign-in", "/account", "security"),
@@ -179,6 +180,20 @@ function userMenu(anchor) {
       h("button", { type: "button", class: "menu-item", onclick: () => { close(); signOut(); } },
         icon("logout"), h("span", { class: "menu-label" }, "Sign out")));
   }, { align: "end", label: "Your account", cls: "user-menu" });
+}
+
+// workingIn lets a platform administrator switch organization from the
+// user menu (on phones the top bar has no room for the list).
+function workingIn(close) {
+  if (!state.platform || !state.memberships.length) return null;
+  const item = (id, label, disabled) => h("button", { type: "button", class: "menu-item", role: "menuitemradio",
+    "aria-checked": String(state.context === id), disabled, onclick: () => {
+      close();
+      if (state.context !== id) switchContext(id).catch((err) => toast(err.message, "bad"));
+    } }, icon(state.context === id ? "check" : id ? "domain" : "tune", { size: 20 }), h("span", { class: "menu-label" }, label));
+  return h("div", { class: "working-in" }, h("div", { class: "menu-sep" }), h("div", { class: "menu-heading" }, "Working in"),
+    item("", "System administration"),
+    state.memberships.map((m) => item(m.tenant_id, `${m.tenant_name} (${roleWord(m.role)})`, m.tenant_disabled)));
 }
 
 function topbar(routes, active) {

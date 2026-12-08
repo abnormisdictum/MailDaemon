@@ -1,7 +1,7 @@
 // The message list: search, filters, sort, collapsible groups (starred
 // first, then by importance), selection and actions on the selection.
 import { h, api, toast } from "../lib.js";
-import { icon, iconButton, menu, popover, onContext, contextMenu } from "../ui.js";
+import { icon, iconButton, menu, popover, onContext, onLongPress, contextMenu } from "../ui.js";
 import { importanceIcon } from "./actions.js";
 import { fmtShort, fmtSize, plural, sender, subjectOf, tagChip, loadPref, savePref } from "./util.js";
 
@@ -56,6 +56,13 @@ export function messageList(ctx) {
     searchTimer = setTimeout(() => { st.q = search.value.trim(); clearSelection(); load().catch(report); }, 300);
   });
   const bar = h("div", { class: "list-bar", role: "toolbar", "aria-label": "Message list" });
+  const title = h("h2", { class: "list-title" });
+  const head = h("div", { class: "list-head" },
+    iconButton("menu", "Folders", () => ctx.toggleFolders(), { cls: "ghost narrow-only" }), title,
+    iconButton("creation", "Ask AI about your mail", () => ctx.ask({}), { cls: "ghost narrow-only" }));
+  // On phones, writing is one thumb away.
+  const fab = h("button", { type: "button", class: "fab", title: "Compose", "aria-label": "Compose", onclick: () => ctx.compose({}) },
+    icon("email-edit-outline", { size: 24 }));
   const chips = h("div", { class: "filter-chips" });
   const rows = h("div", { class: "rows", role: "list", "aria-label": "Messages" });
   const report = (e) => toast(e.message, "bad");
@@ -288,6 +295,9 @@ export function messageList(ctx) {
       if (checked && selectedCount() > 1) contextMenu(e, ctx.actions.targetItems(selection(), el));
       else contextMenu(e, ctx.actions.messageItems(m, el));
     });
+    // On a touch screen a long press selects, as in phone mail apps; the
+    // selection bar then has every action.
+    onLongPress(el, () => select(m, !checked, false));
     return el;
   }
 
@@ -323,9 +333,10 @@ export function messageList(ctx) {
       return;
     }
     if (!el.contains(search)) {
-      el.replaceChildren(h("div", { class: "list-tools" },
-        h("div", { class: "search-box" }, icon("magnify", { size: 18 }), search), bar, chips), rows);
+      el.replaceChildren(h("div", { class: "list-tools" }, head,
+        h("div", { class: "search-box" }, icon("magnify", { size: 18 }), search), bar, chips), rows, fab);
     }
+    title.textContent = ctx.viewTitle();
     drawBar();
     drawChips();
     rows.classList.toggle("selecting", selectedCount() > 0);

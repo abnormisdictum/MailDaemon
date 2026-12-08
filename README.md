@@ -239,6 +239,13 @@ keys) to resize them; double-click a border to reset it. The widths are
 remembered in the browser. Buttons are Material Design Icons, each with a
 tooltip and an accessible name.
 
+**On a phone** the list fills the screen: the ☰ button opens the folders
+as a drawer, a message opens full screen with a back button, and the
+compose button floats at the bottom. Menus and confirmations open as
+bottom sheets. A long press selects a message (the selection bar then has
+every action) and opens the menu of a folder or an account. Mail designed
+for a wide screen is scaled to fit, and large dialogs fill the screen.
+
 **Menus everywhere.** Right-click (or press Shift+F10 or the menu key) for a
 menu that fits what is under the pointer:
 - a message: open, reply, forward, read state, star, importance, tags, move,
