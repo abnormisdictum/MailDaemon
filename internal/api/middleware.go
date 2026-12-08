@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/auth"
+	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 )
 
@@ -101,16 +102,37 @@ func clientIP(r *http.Request) string {
 
 // principal is the signed-in user of a request.
 type principal struct {
-	User    *store.User
+	// User is the effective user. For a platform administrator working in an
+	// organization they joined, TenantID, TenantName and Role are those of the
+	// membership, so every organization-level handler treats them like any
+	// other member of that organization.
+	User *store.User
+	// Real is the account as stored.
+	Real    *store.User
 	Session *store.Session
+	// MFAPolicy says two-factor authentication is required for this user;
+	// MFARequired that it is required but not set up yet.
+	MFAPolicy, MFARequired bool
 }
 
-// scope is the database scope the user's own data lives in.
+// platformAdmin reports whether the signed-in account is a platform admin,
+// whichever organization they are working in.
+func (p *principal) platformAdmin() bool { return p.Real.Role == store.RolePlatformAdmin }
+
+// scope is the database scope of the organization the user works in.
 func (p *principal) scope() store.Scope {
 	if p.User.Role == store.RolePlatformAdmin {
 		return store.SystemScope()
 	}
 	return store.TenantScope(p.User.TenantID)
+}
+
+// selfScope is the database scope the user's own account row lives in.
+func (p *principal) selfScope() store.Scope {
+	if p.platformAdmin() {
+		return store.SystemScope()
+	}
+	return store.TenantScope(p.Real.TenantID)
 }
 
 type ctxKey struct{}
@@ -133,7 +155,16 @@ func (s *Server) loadPrincipal(r *http.Request) (*principal, error) {
 		if user.Disabled || user.TenantDisabled {
 			return errNoSession
 		}
-		p = principal{User: user, Session: sess}
+		p = principal{User: user, Real: user, Session: sess}
+		if user.Role == store.RolePlatformAdmin && sess.Context != "" {
+			if err := s.applyContext(tx, &p); err != nil {
+				return err
+			}
+		}
+		if p.MFAPolicy, err = s.mfaPolicy(tx, &p); err != nil {
+			return err
+		}
+		p.MFARequired = p.MFAPolicy && !user.HasMFA()
 		return tx.TouchSession(sess.ID)
 	})
 	if errors.Is(err, store.ErrNotFound) {
@@ -142,10 +173,48 @@ func (s *Server) loadPrincipal(r *http.Request) (*principal, error) {
 	return &p, err
 }
 
+// applyContext makes a platform administrator a member of the organization
+// their session works in, or returns the session to system administration
+// if they are no longer a member.
+func (s *Server) applyContext(tx *store.Tx, p *principal) error {
+	list, err := tx.AdminMemberships(p.Real.ID)
+	if err != nil {
+		return err
+	}
+	for _, m := range list {
+		if m.TenantID == p.Session.Context && !m.TenantDisabled {
+			eff := *p.Real
+			eff.TenantID, eff.TenantName, eff.Role = m.TenantID, m.TenantName, m.Role
+			p.User = &eff
+			return nil
+		}
+	}
+	p.Session.Context = ""
+	return tx.SetSessionTenant(p.Session.ID, "")
+}
+
+// mfaPolicy reports whether the platform or the user's organization requires
+// two-factor authentication for this user. It needs system scope.
+func (s *Server) mfaPolicy(tx *store.Tx, p *principal) (bool, error) {
+	policy, err := s.settings.Str(tx, settings.Platform, "", "auth.require_mfa")
+	if err != nil {
+		return false, err
+	}
+	admin := p.platformAdmin() || p.User.Role == store.RoleTenantAdmin
+	if policy == "everyone" || (policy == "admins" && admin) {
+		return true, nil
+	}
+	if p.User.Role == store.RolePlatformAdmin || p.User.TenantID == "" {
+		return false, nil
+	}
+	return s.settings.Bool(tx, settings.Tenant, p.User.TenantID, "auth.require_mfa")
+}
+
 // access levels for authed.
 const (
 	anyUser         = iota
-	pendingPassword // also allowed while a password change is required
+	pendingPassword // also allowed while a password change or two-factor setup is required
+	mfaSetup        // also allowed while two-factor setup is required
 	tenantAdmin
 	platformAdmin
 )
@@ -168,9 +237,15 @@ func (s *Server) authed(level int, h func(http.ResponseWriter, *http.Request) er
 				Detail: "Choose a new password before continuing.", Code: "password_change_required"})
 			return
 		}
+		if p.MFARequired && level != pendingPassword && level != mfaSetup {
+			writeProblem(w, &problem{Status: http.StatusForbidden, Title: "Two-factor authentication required",
+				Detail: "Your administrator requires two-factor authentication. Add an authenticator app or a passkey before continuing.",
+				Code:   "mfa_setup_required"})
+			return
+		}
 		switch {
 		case level == tenantAdmin && p.User.Role != store.RoleTenantAdmin,
-			level == platformAdmin && p.User.Role != store.RolePlatformAdmin:
+			level == platformAdmin && !p.platformAdmin():
 			writeProblem(w, forbidden("Your role does not allow this."))
 			return
 		}

@@ -129,8 +129,10 @@ func (t *Tx) DueMailAccounts() ([]MailAccount, error) {
 	return t.accounts(`SELECT ` + accountCols + ` FROM mail_accounts a WHERE (a.sync_requested OR (a.sync_enabled AND
 		(a.last_sync_at IS NULL OR a.last_sync_at < now() - make_interval(mins => a.sync_interval_minutes)))
 		OR EXISTS (SELECT 1 FROM mail_ops o WHERE o.account_id = a.id AND o.next_attempt_at <= now()))
-		AND EXISTS (SELECT 1 FROM users u JOIN tenants t ON t.id = u.tenant_id
-			WHERE u.id = a.user_id AND NOT u.disabled AND NOT t.disabled)
+		AND EXISTS (SELECT 1 FROM users u JOIN tenants t ON t.id = a.tenant_id
+			WHERE u.id = a.user_id AND NOT u.disabled AND NOT t.disabled
+			AND (u.tenant_id = a.tenant_id OR EXISTS (SELECT 1 FROM admin_memberships m
+				WHERE m.user_id = u.id AND m.tenant_id = a.tenant_id)))
 		ORDER BY a.sync_requested DESC, a.last_sync_at NULLS FIRST LIMIT 50`)
 }
 

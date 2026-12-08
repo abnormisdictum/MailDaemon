@@ -4,8 +4,11 @@ import {
   openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme,
 } from "./lib.js";
 import { mailView } from "./mail.js";
+import { securityCard, mfaLoginStep, passkeySignIn } from "./security.js";
 
-const state = { boot: null, me: null, minPw: 12, started: false };
+// me is the effective user: for a platform administrator working in an
+// organization, its tenant and role are those of the membership.
+const state = { boot: null, me: null, minPw: 12, started: false, platform: false, memberships: [], context: "", mfaRequired: false };
 
 const ROLE_LABEL = {
   platform_admin: "Platform administrator",
@@ -16,23 +19,30 @@ const ROLE_LABEL = {
 // ---- routing ----
 
 // Every page is one click away in the top bar; every action is one more click.
-const ROUTES = {
-  platform_admin: [
-    { path: "/organizations", title: "Organizations", view: organizationsView },
-    { path: "/system", title: "System settings", view: systemSettingsView },
-    { path: "/activity", title: "Activity", view: activityView },
-  ],
+const PLATFORM_ROUTES = [
+  { path: "/organizations", title: "Organizations", view: organizationsView },
+  { path: "/system", title: "System settings", view: systemSettingsView },
+  { path: "/system/activity", title: "System activity", view: (main) => activityView(main, true) },
+];
+const ORG_ROUTES = {
   tenant_admin: [
     { path: "/mail", title: "Mail", view: mailView },
     { path: "/users", title: "Users", view: usersView },
     { path: "/settings", title: "Settings", view: tenantSettingsView },
-    { path: "/activity", title: "Activity", view: activityView },
+    { path: "/activity", title: "Activity", view: (main) => activityView(main, false) },
   ],
   user: [
     { path: "/mail", title: "Mail", view: mailView },
   ],
 };
 const ACCOUNT_ROUTE = { path: "/account", title: "Account", view: accountView };
+
+// routesFor lists the pages of the organization the user works in, then, for
+// platform administrators, the system pages.
+function routesFor() {
+  const org = (ORG_ROUTES[state.me.role] || []).map((r) => ({ ...r, org: true }));
+  return state.platform ? org.concat(PLATFORM_ROUTES) : org;
+}
 
 function navigate(path, replace = false) {
   if (location.pathname !== path) history[replace ? "replaceState" : "pushState"](null, "", path);
@@ -51,6 +61,8 @@ function onAuthError(err) {
   if (err.code === "unauthenticated") {
     state.me = null;
     toast("Your session has ended. Sign in again.", "bad");
+  } else if (err.code === "mfa_setup_required") {
+    state.mfaRequired = true;
   } else if (state.me) {
     state.me.must_change_password = true;
   }
@@ -65,6 +77,10 @@ async function loadSession() {
     const r = await api("GET", "/me");
     state.me = r.user;
     state.minPw = r.min_password_length;
+    state.platform = r.platform_admin;
+    state.memberships = r.memberships || [];
+    state.context = r.context || "";
+    state.mfaRequired = r.mfa_required;
   } catch (err) {
     if (err.status !== 401) throw err;
   }
@@ -100,7 +116,12 @@ function render() {
     setTitle("Choose a new password");
     return mount(forcedPasswordView());
   }
-  const routes = ROUTES[state.me.role] || [];
+  if (state.mfaRequired) {
+    if (path !== "/security-setup") history.replaceState(null, "", "/security-setup");
+    setTitle("Set up two-factor authentication");
+    return mount(forcedMFAView());
+  }
+  const routes = routesFor();
   let route = path === ACCOUNT_ROUTE.path ? ACCOUNT_ROUTE : routes.find((r) => r.path === path);
   if (!route) {
     route = routes[0] || ACCOUNT_ROUTE;
@@ -119,13 +140,13 @@ function render() {
 // ---- layout ----
 
 const THEME_NEXT = { system: "light", light: "dark", dark: "system" };
-const THEME_LABEL = { system: "Theme: System", light: "Theme: Light", dark: "Theme: Dark" };
+const THEME_ICON = { system: "◐", light: "☀", dark: "☾" };
 
 function themeButton() {
-  const btn = h("button", { class: "ghost small", type: "button" });
+  const btn = h("button", { class: "ghost small theme-btn", type: "button" });
   const update = () => {
     const t = getTheme();
-    btn.textContent = THEME_LABEL[t];
+    btn.textContent = THEME_ICON[t];
     btn.title = `Theme: ${t}. Click for ${THEME_NEXT[t]}.`;
     btn.setAttribute("aria-label", btn.title);
   };
@@ -135,17 +156,43 @@ function themeButton() {
 }
 
 function topbar(routes, active) {
-  const link = (r, cls) => h("a", { href: r.path, class: cls, "aria-current": r === active ? "page" : null }, r.title);
-  return h("header", { class: "topbar" },
+  const link = (r, i) => [
+    i > 0 && r.org !== routes[i - 1].org ? h("span", { class: "nav-sep", "aria-hidden": "true" }) : null,
+    h("a", { href: r.path, "aria-current": r === active ? "page" : null }, r.title)];
+  return h("header", { class: "topbar" + (routes.length > 5 ? " crowded" : "") },
     h("div", { class: "topbar-inner" },
       h("a", { href: routes[0]?.path || "/account", class: "brand" },
         h("img", { src: "/favicon.svg", alt: "" }), state.boot.instance_name),
-      h("nav", { class: "nav", "aria-label": "Main" }, routes.map((r) => link(r))),
+      contextSwitcher(),
+      h("nav", { class: "nav", "aria-label": "Main" }, routes.map(link)),
       h("div", { class: "topbar-actions" },
         themeButton(),
         h("a", { href: "/account", class: "user-link", title: "Your account",
           "aria-current": active === ACCOUNT_ROUTE ? "page" : null }, state.me.name),
         h("button", { class: "small", type: "button", onclick: signOut }, "Sign out"))));
+}
+
+const roleWord = (role) => (role === "tenant_admin" ? "administrator" : "member");
+
+// contextSwitcher lets a platform administrator choose the organization they
+// work in, with their own mailboxes there.
+function contextSwitcher() {
+  if (!state.platform || !state.memberships.length) return null;
+  const select = h("select", { class: "context", "aria-label": "Working in", title: "Working in" },
+    h("option", { value: "" }, "System administration"),
+    state.memberships.map((m) => h("option", { value: m.tenant_id, disabled: m.tenant_disabled },
+      `${m.tenant_name} (${roleWord(m.role)})${m.tenant_disabled ? ", disabled" : ""}`)));
+  select.value = state.context;
+  select.addEventListener("change", () => switchContext(select.value).catch((err) => { toast(err.message, "bad"); select.value = state.context; }));
+  return select;
+}
+
+async function switchContext(tenantID, path) {
+  await api("POST", "/me/context", { tenant_id: tenantID });
+  await loadSession();
+  const m = state.memberships.find((x) => x.tenant_id === tenantID);
+  toast(m ? `Working in ${m.tenant_name}.` : "Working in system administration.");
+  navigate(path || routesFor()[0].path, true);
 }
 
 async function signOut() {
@@ -221,21 +268,44 @@ function setupView() {
 }
 
 function loginView() {
-  const form = h("form", null,
-    formError(),
-    field({ label: "Email", name: "email", type: "email", required: true, autocomplete: "username" }),
-    field({ label: "Password", name: "password", type: "password", required: true, autocomplete: "current-password" }),
-    h("button", { type: "submit", class: "primary block", "data-busy": "Signing in…" }, "Sign in"));
-
-  bindForm(form, async (v) => {
-    await api("POST", "/auth/login", v);
+  const body = h("div");
+  const signedIn = async () => {
     await loadSession();
     const next = sessionStorage.getItem("after-login") || "/";
     sessionStorage.removeItem("after-login");
     navigate(next, true);
-  });
+  };
 
-  return authLayout([h("h1", null, "Sign in"), h("p", { class: "lead" }, `Sign in to ${state.boot.instance_name}.`), form]);
+  function passwordStep() {
+    const form = h("form", null,
+      formError(),
+      field({ label: "Email", name: "email", type: "email", required: true, autocomplete: "username webauthn" }),
+      field({ label: "Password", name: "password", type: "password", required: true, autocomplete: "current-password" }),
+      h("button", { type: "submit", class: "primary block", "data-busy": "Signing in…" }, "Sign in"));
+    bindForm(form, async (v) => {
+      const r = await api("POST", "/auth/login", v);
+      if (r.mfa_required) {
+        body.replaceChildren(h("h1", null, "Two-factor authentication"),
+          mfaLoginStep({ token: r.mfa_token, methods: r.methods, onSignedIn: signedIn, onCancel: passwordStep }));
+        return;
+      }
+      await signedIn();
+    });
+    const result = h("p", { class: "result bad", role: "alert" });
+    const passkey = window.PublicKeyCredential && window.isSecureContext
+      ? h("div", { class: "or" }, h("span", null, "or"),
+        h("button", { type: "button", class: "block", onclick: async (e) => {
+          e.target.disabled = true;
+          result.textContent = "";
+          try { await passkeySignIn(); await signedIn(); }
+          catch (err) { result.textContent = err.message; }
+          finally { e.target.disabled = false; }
+        } }, "Sign in with a passkey"), result)
+      : null;
+    body.replaceChildren(h("h1", null, "Sign in"), h("p", { class: "lead" }, `Sign in to ${state.boot.instance_name}.`), form, passkey);
+  }
+  passwordStep();
+  return authLayout(body);
 }
 
 function passwordForm({ submitLabel, onDone }) {
@@ -270,6 +340,27 @@ function forcedPasswordView() {
   ]);
 }
 
+function forcedMFAView() {
+  const escape = state.platform && state.context
+    ? h("button", { type: "button", class: "ghost", onclick: () => switchContext("").catch((err) => toast(err.message, "bad")) },
+      "Switch to system administration")
+    : null;
+  return authLayout([
+    h("h1", null, "Set up two-factor authentication"),
+    h("p", { class: "lead" }, state.platform && state.context
+      ? `${state.me.tenant_name} requires two-factor authentication. Add an authenticator app or a passkey to continue.`
+      : "Your administrator requires two-factor authentication. Add an authenticator app or a passkey to continue."),
+    securityCard((s) => {
+      if (s.has) {
+        state.mfaRequired = false;
+        toast("Two-factor authentication is on.");
+        navigate("/", true);
+      }
+    }),
+    h("div", { class: "form-actions start" }, escape, h("button", { type: "button", class: "ghost", onclick: signOut }, "Sign out")),
+  ], true);
+}
+
 // ---- tables ----
 
 // table renders rows; columns: [{label, cell(row) -> node|string, className}].
@@ -287,7 +378,7 @@ const badge = (text, kind = "") => h("span", { class: "badge " + kind }, text);
 
 async function accountView(main) {
   const me = state.me;
-  main.append(pageHead("Account", "Your profile, password, appearance and signed-in devices."));
+  main.append(pageHead("Account", "Your profile, password, two-factor authentication, appearance and signed-in devices."));
 
   const profile = h("form", null,
     formError(),
@@ -295,7 +386,9 @@ async function accountView(main) {
       field({ label: "Name", name: "name", required: true, value: me.name, maxlength: 100, autocomplete: "name" }),
       field({ label: "Email", name: "email_display", value: me.email, disabled: true,
         help: "Only an administrator can change an email address." })),
-    h("p", { class: "muted small" }, `Role: ${ROLE_LABEL[me.role]}${me.tenant_name ? ` in ${me.tenant_name}` : ""}`),
+    h("p", { class: "muted small" }, state.platform
+      ? `Role: Platform administrator${me.tenant_name ? `, working in ${me.tenant_name} as ${roleWord(me.role)}` : ""}`
+      : `Role: ${ROLE_LABEL[me.role]}${me.tenant_name ? ` in ${me.tenant_name}` : ""}`),
     h("div", { class: "form-actions start" }, h("button", { type: "submit", class: "primary" }, "Save profile")));
   bindForm(profile, async (v) => {
     const r = await api("PATCH", "/me", { name: v.name });
@@ -316,6 +409,7 @@ async function accountView(main) {
     h("section", { class: "card" }, h("h2", null, "Password"),
       h("p", { class: "muted" }, "Changing your password signs you out on all other devices."),
       passwordForm({ submitLabel: "Change password", onDone: async () => { toast("Password changed. Other devices were signed out."); await loadSessions(); } })),
+    securityCard(),
     h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
     h("section", { class: "card" }, h("h2", null, "Signed-in devices"),
       h("p", { class: "muted" }, "Sign out any device you do not recognize."), sessions));
@@ -361,6 +455,7 @@ async function usersView(main) {
   search.addEventListener("input", draw);
 
   function status(u) {
+    if (u.platform_member) return badge("Platform administrator", "accent");
     if (u.disabled) return badge("Disabled", "bad");
     if (u.must_change_password) return badge("Must change password", "warn");
     return badge("Active", "ok");
@@ -375,10 +470,17 @@ async function usersView(main) {
           h("div", { class: "cell-sub" }, u.email)) },
       { label: "Role", cell: (u) => ROLE_LABEL[u.role] },
       { label: "Status", cell: status },
+      { label: "Two-factor", cell: (u) => u.totp_enabled || u.passkeys
+          ? badge([u.totp_enabled && "App", u.passkeys && `${u.passkeys} passkey${u.passkeys > 1 ? "s" : ""}`].filter(Boolean).join(" + "), "ok")
+          : badge("Off") },
       { label: "Added", cell: (u) => fmtDate(u.created_at) },
-      { label: "", className: "actions", cell: (u) => [
+      { label: "", className: "actions", cell: (u) => u.platform_member
+          ? h("span", { class: "muted small", title: "Platform administrators manage their own membership under Organizations." }, "Managed by the platform")
+          : [
           h("button", { class: "small", onclick: () => userDialog(u) }, "Edit"),
           u.id === state.me.id ? null : h("button", { class: "small", onclick: () => resetDialog(u) }, "Reset password"),
+          u.id === state.me.id || !(u.totp_enabled || u.passkeys) ? null
+            : h("button", { class: "small", onclick: () => resetMFA(u) }, "Reset two-factor"),
           u.id === state.me.id ? null : h("button", { class: "small danger", onclick: () => deleteUser(u) }, "Delete"),
         ] },
     ], rows, q ? "No users match the filter." : "No users yet."));
@@ -441,6 +543,20 @@ async function usersView(main) {
     });
   }
 
+  function resetMFA(u) {
+    confirmAction({
+      title: `Reset two-factor authentication for ${u.name}?`,
+      message: `Removes ${u.name}'s authenticator app, passkeys and recovery codes, for example after a lost phone. They can then sign in with their password alone and set up two-factor authentication again.`,
+      confirmLabel: "Reset two-factor",
+      action: async () => {
+        await api("POST", `/admin/users/${u.id}/mfa-reset`);
+        users = users.map((x) => (x.id === u.id ? { ...x, totp_enabled: false, passkeys: 0, recovery_codes_left: 0 } : x));
+        draw();
+        toast(`Two-factor authentication was reset for ${u.name}.`);
+      },
+    });
+  }
+
   function deleteUser(u) {
     confirmAction({
       title: `Delete ${u.name}?`,
@@ -464,21 +580,65 @@ async function organizationsView(main) {
   let tenants = await api("GET", "/platform/tenants");
   const list = h("div");
   main.append(
-    pageHead("Organizations", "Each organization has its own users and settings. Data is never shared between organizations.",
+    pageHead("Organizations", "Each organization has its own users and settings. Data is never shared between organizations. Join one to have your own mailboxes there.",
       h("button", { class: "primary", onclick: () => createDialog() }, "Add organization")),
     list);
+
+  const membership = (t) => state.memberships.find((m) => m.tenant_id === t.id);
+  const refresh = async () => { await loadSession(); tenants = await api("GET", "/platform/tenants"); render(); };
 
   function draw() {
     list.replaceChildren(table([
       { label: "Name", cell: (t) => h("span", { class: "cell-main" }, t.name) },
       { label: "Users", cell: (t) => String(t.users) },
       { label: "Status", cell: (t) => t.disabled ? badge("Disabled", "bad") : badge("Active", "ok") },
+      { label: "You", cell: (t) => { const m = membership(t); return m ? badge(m.role === "tenant_admin" ? "Administrator" : "Member", "accent") : h("span", { class: "muted" }, "Not a member"); } },
       { label: "Created", cell: (t) => fmtDate(t.created_at) },
-      { label: "", className: "actions", cell: (t) => [
-          h("button", { class: "small", onclick: () => editDialog(t) }, "Edit"),
-          h("button", { class: "small danger", onclick: () => deleteTenant(t) }, "Delete"),
-        ] },
+      { label: "", className: "actions", cell: (t) => {
+          const m = membership(t);
+          return [
+            m && !t.disabled ? h("button", { class: "small primary", onclick: () => switchContext(t.id).catch((err) => toast(err.message, "bad")) }, "Open") : null,
+            h("button", { class: "small", onclick: () => joinDialog(t, m) }, m ? "Change role" : "Join"),
+            m ? h("button", { class: "small", onclick: () => leaveTenant(t) }, "Leave") : null,
+            h("button", { class: "small", onclick: () => editDialog(t) }, "Edit"),
+            h("button", { class: "small danger", onclick: () => deleteTenant(t) }, "Delete"),
+          ];
+        } },
     ], tenants, "No organizations yet. Add one to create its first administrator."));
+  }
+
+  const joinOptions = [["user", "Member: my own mailboxes"], ["tenant_admin", "Administrator: my own mailboxes, and I also manage its users and settings"]];
+
+  function joinDialog(t, m) {
+    openDialog(m ? `Your role in ${t.name}` : `Join ${t.name}`, (close) => {
+      const form = h("form", null,
+        h("p", null, "You keep your platform administrator account and sign-in. Its other users see you in their user list but cannot change your account; your mail there stays private to you."),
+        formError(),
+        field({ label: "Join as", name: "role", type: "select", value: m?.role || "user", options: joinOptions }),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", onclick: close }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, m ? "Save role" : "Join")));
+      return bindForm(form, async (v) => {
+        await api("PUT", `/platform/tenants/${t.id}/membership`, v);
+        close();
+        toast(m ? "Role changed." : `You joined ${t.name}. Choose it in "Working in" at the top to use its mail.`);
+        await refresh();
+      });
+    });
+  }
+
+  function leaveTenant(t) {
+    confirmAction({
+      title: `Leave ${t.name}?`,
+      message: `Your mail accounts in ${t.name} and all of their downloaded mail are deleted from MailDaemon. Mail on the mail servers is not touched.`,
+      confirmLabel: "Leave and delete my mail there",
+      requireText: t.name,
+      action: async () => {
+        await api("DELETE", `/platform/tenants/${t.id}/membership`);
+        toast(`You left ${t.name}.`);
+        await refresh();
+      },
+    });
   }
 
   function createDialog() {
@@ -486,6 +646,9 @@ async function organizationsView(main) {
       const form = h("form", null,
         formError(),
         field({ label: "Organization name", name: "name", required: true, maxlength: 100 }),
+        field({ label: "Join it yourself", name: "join_as", type: "select", value: "",
+          options: [["", "No"], ["user", "Yes, as a member"], ["tenant_admin", "Yes, as an administrator"]],
+          help: "Gives you your own mailboxes in this organization. As an administrator you can also leave the fields below empty." }),
         h("h3", { class: "subhead" }, "First administrator"),
         h("p", { class: "muted small mb" }, "This person manages the organization's users and settings."),
         field({ label: "Name", name: "admin_name", required: true, maxlength: 100 }),
@@ -494,13 +657,19 @@ async function organizationsView(main) {
         h("div", { class: "form-actions" },
           h("button", { type: "button", onclick: close }, "Cancel"),
           h("button", { type: "submit", class: "primary" }, "Add organization")));
+      const adminFields = ["admin_name", "admin_email", "admin_password"].map((n) => form.elements[n]);
+      form.elements.join_as.addEventListener("change", (e) => {
+        const optional = e.target.value === "tenant_admin";
+        adminFields.forEach((el) => (el.required = !optional));
+        form.querySelector(".subhead").textContent = optional ? "Another administrator (optional)" : "First administrator";
+      });
       return bindForm(form, async (v) => {
         const t = await api("POST", "/platform/tenants", v);
         tenants.push(t);
         tenants.sort((a, b) => a.name.localeCompare(b.name));
-        draw();
-        toast(`${t.name} was added. Share the temporary password with its administrator.`);
         close();
+        toast(v.admin_email ? `${t.name} was added. Share the temporary password with its administrator.` : `${t.name} was added.`);
+        if (v.join_as) await refresh(); else draw();
       });
     });
   }
@@ -558,6 +727,12 @@ async function settingsForm(main, path, { onSaved } = {}) {
         return field({ label: d.label, name: d.key, type: "checkbox", value: v, help: d.help });
       case "int":
         return field({ label: d.label, name: d.key, type: "number", value: v, min: d.min, max: d.max, required: true, help: d.help + range });
+      case "text":
+        return field({ label: d.label, name: d.key, type: "textarea", value: v, rows: 5, maxlength: d.max || null,
+          help: d.help + (d.max ? ` At most ${d.max.toLocaleString()} characters.` : "") });
+      case "choice":
+        return field({ label: d.label, name: d.key, type: "select", value: v, help: d.help,
+          options: d.options.map((o) => [o.value, o.label]) });
       case "secret": {
         const f = field({ label: d.label, name: d.key, type: "password", autocomplete: "new-password",
           placeholder: v ? "Stored. Type a new value to replace it." : "Not set", help: d.help });
@@ -698,6 +873,13 @@ const ACTION_LABEL = {
   "setup.completed": "Completed setup",
   "auth.login": "Signed in",
   "auth.login_failed": "Failed sign-in",
+  "auth.mfa_failed": "Failed two-factor check",
+  "user.mfa_added": "Turned on two-factor",
+  "user.mfa_removed": "Removed a two-factor method",
+  "user.mfa_reset": "Reset someone's two-factor",
+  "user.recovery_codes": "Created new recovery codes",
+  "membership.joined": "Platform administrator joined",
+  "membership.left": "Platform administrator left",
   "user.created": "Added user",
   "user.updated": "Changed user",
   "user.deleted": "Deleted user",
@@ -709,11 +891,10 @@ const ACTION_LABEL = {
   "tenant.deleted": "Deleted organization",
 };
 
-async function activityView(main) {
-  const platform = state.me.role === "platform_admin";
+async function activityView(main, platform) {
   const path = platform ? "/platform/audit" : "/admin/audit";
   let entries = await api("GET", path);
-  main.append(pageHead("Activity",
+  main.append(pageHead(platform ? "System activity" : "Activity",
     platform ? "Sign-ins and changes across the instance, newest first."
       : `Sign-ins and changes in ${state.me.tenant_name}, newest first.`));
   const list = h("div");

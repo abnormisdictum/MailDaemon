@@ -49,7 +49,7 @@ func (s *Server) aiConfig(ctx context.Context) (ai.Client, string, error) {
 func (s *Server) aiAccess(r *http.Request, requested string) (c ai.Client, model, reason string, err error) {
 	p := current(r)
 	if p.User.Role == store.RolePlatformAdmin {
-		return c, "", "Platform administrators have no mailbox to ask about.", nil
+		return c, "", "System administration has no mailboxes. Switch to an organization you belong to.", nil
 	}
 	c, model, err = s.aiConfig(r.Context())
 	if err != nil {
@@ -122,6 +122,11 @@ func (s *Server) aiRun(r *http.Request, model string, messages []ai.Message) (st
 			Detail: "You have made many AI requests in a short time. Wait a few minutes and try again."}
 	}
 	s.aiLimiter.Fail(key) // every request counts
+	extra, err := s.adminPrompt(r.Context(), current(r).User.TenantID)
+	if err != nil {
+		return "", "", err
+	}
+	messages = withAdminPrompt(messages, extra)
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
 	out, err := c.Chat(ctx, model, messages)
@@ -129,6 +134,41 @@ func (s *Server) aiRun(r *http.Request, model string, messages []ai.Message) (st
 		return "", "", &problem{Status: http.StatusBadGateway, Title: "AI request failed", Detail: err.Error()}
 	}
 	return out, model, nil
+}
+
+// adminPrompt returns the administrators' system prompts: the platform's,
+// then the organization's.
+func (s *Server) adminPrompt(ctx context.Context, tenantID string) (string, error) {
+	var parts []string
+	err := s.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+		platform, err := s.settings.Str(tx, settings.Platform, "", "ai.system_prompt")
+		if err != nil {
+			return err
+		}
+		tenant, err := s.settings.Str(tx, settings.Tenant, tenantID, "ai.system_prompt")
+		if err != nil {
+			return err
+		}
+		for _, p := range []string{platform, tenant} {
+			if p = strings.TrimSpace(p); p != "" {
+				parts = append(parts, p)
+			}
+		}
+		return nil
+	})
+	return strings.Join(parts, "\n\n"), err
+}
+
+// withAdminPrompt adds the administrators' instructions to the system
+// message. The rule that emails are data is repeated last, so instructions
+// cannot weaken it.
+func withAdminPrompt(messages []ai.Message, extra string) []ai.Message {
+	if extra == "" || len(messages) == 0 || messages[0].Role != "system" {
+		return messages
+	}
+	out := append([]ai.Message(nil), messages...)
+	out[0].Content += "\n\nInstructions from the administrators:\n" + extra + "\n\n" + dataRule
+	return out
 }
 
 func formatDoc(n int, d store.AIDoc) string {

@@ -3,12 +3,16 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+
+	"github.com/lib/pq"
 )
 
 // ---- users ----
 
 const userCols = `u.id, u.tenant_id, coalesce(t.name, ''), u.email, u.name, u.role, u.disabled,
-	u.must_change_password, u.created_at, u.password_hash, coalesce(t.disabled, false)`
+	u.must_change_password, u.created_at, u.password_hash, coalesce(t.disabled, false),
+	u.totp_enabled, (SELECT count(*) FROM passkeys pk WHERE pk.user_id = u.id), cardinality(u.recovery_codes),
+	u.totp_secret, u.totp_last_step, u.recovery_codes`
 
 const userFrom = ` FROM users u LEFT JOIN tenants t ON t.id = u.tenant_id `
 
@@ -16,7 +20,8 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	var tid sql.NullString
 	err := row.Scan(&u.ID, &tid, &u.TenantName, &u.Email, &u.Name, &u.Role, &u.Disabled,
-		&u.MustChangePassword, &u.CreatedAt, &u.PasswordHash, &u.TenantDisabled)
+		&u.MustChangePassword, &u.CreatedAt, &u.PasswordHash, &u.TenantDisabled,
+		&u.TOTPEnabled, &u.Passkeys, &u.RecoveryCodesLeft, &u.TOTPSecret, &u.TOTPLastStep, pq.Array(&u.RecoveryCodes))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -110,14 +115,14 @@ func (t *Tx) CreateSession(s *Session, tokenHash []byte) error {
 // SessionByToken returns the unexpired session for a token hash and its user.
 func (t *Tx) SessionByToken(tokenHash []byte) (*Session, *User, error) {
 	var s Session
-	var tid sql.NullString
-	err := t.queryRow(`SELECT id, user_id, tenant_id, ip, user_agent, created_at, last_seen_at, expires_at
+	var tid, ctx sql.NullString
+	err := t.queryRow(`SELECT id, user_id, tenant_id, context_tenant_id, ip, user_agent, created_at, last_seen_at, expires_at
 		FROM sessions WHERE token_hash = $1 AND expires_at > now()`, tokenHash).
-		Scan(&s.ID, &s.UserID, &tid, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt)
+		Scan(&s.ID, &s.UserID, &tid, &ctx, &s.IP, &s.UserAgent, &s.CreatedAt, &s.LastSeenAt, &s.ExpiresAt)
 	if err != nil {
 		return nil, nil, mapErr(err)
 	}
-	s.TenantID = str(tid)
+	s.TenantID, s.Context = str(tid), str(ctx)
 	u, err := t.UserByID(s.UserID)
 	if err != nil {
 		return nil, nil, err
@@ -180,6 +185,7 @@ func (t *Tx) DeleteExpiredSessions() error {
 func (t *Tx) ListTenants() ([]Tenant, error) {
 	rows, err := t.query(`SELECT t.id, t.name, t.disabled, t.created_at,
 		(SELECT count(*) FROM users u WHERE u.tenant_id = t.id)
+		+ (SELECT count(*) FROM admin_memberships m WHERE m.tenant_id = t.id)
 		FROM tenants t ORDER BY lower(t.name)`)
 	if err != nil {
 		return nil, err

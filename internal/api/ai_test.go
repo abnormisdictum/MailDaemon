@@ -17,7 +17,7 @@ func TestAI(t *testing.T) {
 	srv, token, st := testServer(t)
 
 	var mu sync.Mutex
-	var lastPrompt, lastModel string
+	var lastPrompt, lastModel, lastSystem string
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
@@ -29,7 +29,7 @@ func TestAI(t *testing.T) {
 			}
 			json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
-			lastPrompt, lastModel = req.Messages[len(req.Messages)-1].Content, req.Model
+			lastPrompt, lastModel, lastSystem = req.Messages[len(req.Messages)-1].Content, req.Model, req.Messages[0].Content
 			mu.Unlock()
 			w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"The invoice is due Friday [1]."}}]}`))
 		}
@@ -140,4 +140,17 @@ func TestAI(t *testing.T) {
 		return err
 	})
 	a.expect(404, "POST", "/ai/summarize", map[string]string{"message_id": otherID}, nil)
+
+	// Administrators' system prompts go into the system message, platform
+	// first, with the data rule still last.
+	platform.expect(200, "PUT", "/platform/settings", map[string]any{"ai.system_prompt": "Answer in British English."}, nil)
+	a.expect(200, "PUT", "/admin/settings", map[string]any{"ai.system_prompt": "Line one.\nLine two."}, nil)
+	a.expect(200, "POST", "/ai/summarize", map[string]string{"message_id": ans.Sources[0].ID}, &sum)
+	mu.Lock()
+	system := lastSystem
+	mu.Unlock()
+	p, o := strings.Index(system, "British English"), strings.Index(system, "Line one.\nLine two.")
+	if p < 0 || o < p || !strings.HasSuffix(system, dataRule) {
+		t.Fatalf("system message:\n%s", system)
+	}
 }

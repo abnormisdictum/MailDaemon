@@ -50,7 +50,7 @@ export async function api(method, path, body) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new ApiError({ status: res.status, ...data });
-    if (err.code === "unauthenticated" || err.code === "password_change_required") onAuthError(err);
+    if (["unauthenticated", "password_change_required", "mfa_setup_required"].includes(err.code)) onAuthError(err);
     throw err;
   }
   return data;
@@ -87,7 +87,10 @@ export function field(opts) {
         opts.help && h("span", { class: "help", id: helpId }, opts.help),
         h("span", { class: "error", id: errId })));
   }
-  if (opts.type === "select") {
+  if (opts.type === "textarea") {
+    input = h("textarea", { ...common, rows: opts.rows || 4, maxlength: opts.maxlength, placeholder: opts.placeholder });
+    input.value = opts.value ?? "";
+  } else if (opts.type === "select") {
     input = h("select", common, opts.options.map(([v, l, off]) => h("option", { value: v, disabled: !!off }, l)));
     input.value = opts.value ?? "";
   } else {
@@ -246,4 +249,68 @@ export function setTheme(t) {
   if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
   else delete document.documentElement.dataset.theme;
   try { localStorage.setItem("theme", t); } catch { /* storage unavailable */ }
+}
+
+// ---- passkeys (WebAuthn) ----
+
+const b64urlToBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const bytesToB64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+// passkeysSupported reports whether this page can use passkeys at all.
+export const passkeysSupported = () => !!window.PublicKeyCredential && window.isSecureContext;
+
+// passkeysUnavailableReason explains, in words for the user, why not.
+export function passkeysUnavailableReason() {
+  if (!window.isSecureContext) {
+    return "Passkeys need a secure connection: open MailDaemon over HTTPS at its domain name (or at localhost). This page is plain HTTP.";
+  }
+  if (!window.PublicKeyCredential) return "This browser does not support passkeys.";
+  return "";
+}
+
+function passkeyError(err) {
+  if (err && err.name === "NotAllowedError") return new ApiError({ detail: "The passkey request was cancelled or timed out." });
+  if (err && err.name === "InvalidStateError") return new ApiError({ detail: "This passkey is already registered for your account." });
+  if (err && err.name === "SecurityError") return new ApiError({ detail: "The browser refused the passkey for this address. Open MailDaemon at its domain name over HTTPS, or ask an administrator to check Public address in System settings." });
+  return err instanceof ApiError ? err : new ApiError({ detail: (err && err.message) || "The passkey request failed." });
+}
+
+// createPasskey runs navigator.credentials.create with server options.
+export async function createPasskey(pk) {
+  const opts = {
+    ...pk,
+    challenge: b64urlToBytes(pk.challenge),
+    user: { ...pk.user, id: b64urlToBytes(pk.user.id) },
+    excludeCredentials: (pk.excludeCredentials || []).map((c) => ({ ...c, id: b64urlToBytes(c.id) })),
+  };
+  let cred;
+  try { cred = await navigator.credentials.create({ publicKey: opts }); } catch (err) { throw passkeyError(err); }
+  return {
+    id: cred.id, rawId: bytesToB64url(cred.rawId), type: cred.type,
+    response: {
+      clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+      attestationObject: bytesToB64url(cred.response.attestationObject),
+    },
+  };
+}
+
+// getPasskey runs navigator.credentials.get with server options.
+export async function getPasskey(pk) {
+  const opts = {
+    ...pk,
+    challenge: b64urlToBytes(pk.challenge),
+    allowCredentials: (pk.allowCredentials || []).map((c) => ({ ...c, id: b64urlToBytes(c.id) })),
+  };
+  let cred;
+  try { cred = await navigator.credentials.get({ publicKey: opts }); } catch (err) { throw passkeyError(err); }
+  const r = cred.response;
+  return {
+    id: cred.id, rawId: bytesToB64url(cred.rawId), type: cred.type,
+    response: {
+      clientDataJSON: bytesToB64url(r.clientDataJSON),
+      authenticatorData: bytesToB64url(r.authenticatorData),
+      signature: bytesToB64url(r.signature),
+      userHandle: r.userHandle ? bytesToB64url(r.userHandle) : "",
+    },
+  };
 }

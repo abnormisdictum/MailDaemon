@@ -33,6 +33,7 @@ type createTenantRequest struct {
 	AdminName     string `json:"admin_name"`
 	AdminEmail    string `json:"admin_email"`
 	AdminPassword string `json:"admin_password"`
+	JoinAs        string `json:"join_as"` // "", "tenant_admin" or "user": add the signed-in platform admin
 }
 
 // createTenant creates an organization together with its first administrator.
@@ -46,17 +47,24 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	adminName, err := clean("admin_name", "Administrator name", req.AdminName, 1, 100)
-	if err != nil {
-		return err
+	if req.JoinAs != "" {
+		if _, err := cleanTenantRole(req.JoinAs); err != nil {
+			return badRequest("join_as", "Choose how to join: Member or Administrator.")
+		}
 	}
-	email, err := cleanEmail("admin_email", req.AdminEmail)
-	if err != nil {
-		return err
-	}
-	hash, err := s.newPasswordHash(r.Context(), "admin_password", req.AdminPassword)
-	if err != nil {
-		return err
+	// The first administrator is optional when the platform admin joins as one.
+	withAdmin := req.JoinAs != store.RoleTenantAdmin || strings.TrimSpace(req.AdminEmail) != ""
+	var adminName, email, hash string
+	if withAdmin {
+		if adminName, err = clean("admin_name", "Administrator name", req.AdminName, 1, 100); err != nil {
+			return err
+		}
+		if email, err = cleanEmail("admin_email", req.AdminEmail); err != nil {
+			return err
+		}
+		if hash, err = s.newPasswordHash(r.Context(), "admin_password", req.AdminPassword); err != nil {
+			return err
+		}
 	}
 	var t *store.Tenant
 	err = s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) error {
@@ -67,6 +75,18 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) error {
 			}
 			return err
 		}
+		if req.JoinAs != "" {
+			if err := tx.SetAdminMembership(p.Real.ID, t.ID, req.JoinAs); err != nil {
+				return err
+			}
+			t.Users++
+			if err := s.audit(tx, r, p.Real, t.ID, "membership.joined", p.Real.Email+" as "+req.JoinAs); err != nil {
+				return err
+			}
+		}
+		if !withAdmin {
+			return s.audit(tx, r, p.Real, "", "tenant.created", name)
+		}
 		u := store.User{TenantID: t.ID, Email: email, Name: adminName, Role: store.RoleTenantAdmin,
 			PasswordHash: hash, MustChangePassword: true}
 		if err := tx.CreateUser(&u); err != nil {
@@ -75,11 +95,11 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) error {
 			}
 			return err
 		}
-		t.Users = 1
-		if err := s.audit(tx, r, p.User, "", "tenant.created", name+" with administrator "+email); err != nil {
+		t.Users++
+		if err := s.audit(tx, r, p.Real, "", "tenant.created", name+" with administrator "+email); err != nil {
 			return err
 		}
-		return s.audit(tx, r, p.User, t.ID, "user.created", email+" as tenant_admin")
+		return s.audit(tx, r, p.Real, t.ID, "user.created", email+" as tenant_admin")
 	})
 	if err != nil {
 		return err

@@ -36,13 +36,25 @@ type User struct {
 
 	PasswordHash   string `json:"-"`
 	TenantDisabled bool   `json:"-"`
+
+	TOTPEnabled       bool     `json:"totp_enabled"`
+	Passkeys          int      `json:"passkeys"`
+	RecoveryCodesLeft int      `json:"recovery_codes_left"`
+	TOTPSecret        string   `json:"-"` // sealed
+	TOTPLastStep      int64    `json:"-"`
+	RecoveryCodes     []string `json:"-"`                         // SHA-256 hashes
+	PlatformMember    bool     `json:"platform_member,omitempty"` // a platform administrator who joined this organization
 }
+
+// HasMFA reports whether the user has a second factor.
+func (u *User) HasMFA() bool { return u.TOTPEnabled || u.Passkeys > 0 }
 
 // Session is a signed-in browser.
 type Session struct {
 	ID         string    `json:"id"`
 	UserID     string    `json:"-"`
 	TenantID   string    `json:"-"`
+	Context    string    `json:"-"` // organization a platform administrator works in
 	IP         string    `json:"ip"`
 	UserAgent  string    `json:"user_agent"`
 	CreatedAt  time.Time `json:"created_at"`

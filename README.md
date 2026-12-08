@@ -4,9 +4,10 @@ A self-hosted, multi-tenant email server and archive written in Go. All mail
 lives in PostgreSQL, the system is configured through its REST API and admin
 interface, and plugins plus a LocalAI assistant integration extend it.
 
-> **Status:** early. Setup, sign-in, organizations, users, settings, the
-> activity log, reading and sending mail through existing IMAP, POP3 and SMTP
-> accounts (including Microsoft 365), and the LocalAI assistant work.
+> **Status:** early. Setup, sign-in with two-factor authentication and
+> passkeys, organizations, users, settings, the activity log, reading and
+> sending mail through existing IMAP, POP3 and SMTP accounts (including
+> Microsoft 365), and the LocalAI assistant work.
 
 ## Principles
 
@@ -65,10 +66,11 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 
 | Area | Endpoints | Who |
 |---|---|---|
-| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/logout` | Anyone |
-| Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…` | Signed-in users |
-| Organization | `/admin/users…`, `/admin/settings`, `/admin/audit` | Organization administrators |
-| Platform | `/platform/tenants…`, `/platform/settings…`, `/platform/audit` | Platform administrators |
+| Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/logout` | Anyone |
+| Own account | `GET/PATCH /me`, `POST /me/password`, `GET/DELETE /me/sessions…`, `POST /me/context` | Signed-in users |
+| Two-factor | `GET /me/security`, `/me/totp…`, `POST /me/recovery-codes`, `/me/passkeys…` | Signed-in users |
+| Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit` | Organization administrators |
+| Platform | `/platform/tenants…` (incl. `/membership`), `/platform/settings…`, `/platform/audit` | Platform administrators |
 | AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft` | Users whose organization allows AI |
 | Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`), `/mail/parts/{id}/content`, `/mail/send` | The mailbox owner only |
 
@@ -79,13 +81,64 @@ Security measures:
   `SameSite=Strict` cookies.
 - Cross-site requests: rejected by Origin and Sec-Fetch checks, and the API
   accepts JSON only.
-- Sign-in: rate-limited per IP address and per email.
+- Sign-in: rate-limited per IP address and per email, with optional
+  two-factor authentication (see below).
 - Errors: returned as RFC 9457 problem details.
 - Tenant isolation: every query runs under PostgreSQL row-level security, so
   one organization's administrator cannot see another organization's data.
   An integration test checks this in CI.
 - Secrets: values such as the LocalAI API key are encrypted with a master key
   stored in the app's data volume, outside the database.
+
+## Two-factor authentication and passkeys
+
+Every user can protect their account under *Account → Two-factor
+authentication*:
+- **Authenticator app (TOTP, RFC 6238):** scan a QR code, then enter a
+  6-digit code at each sign-in. Each code works once. The secret is
+  encrypted with the master key.
+- **Passkeys (WebAuthn):** sign in with a fingerprint, face, device PIN or
+  security key. A passkey can be the second step after the password, or sign
+  in on its own (*Sign in with a passkey*), in which case it must verify the
+  user. MailDaemon supports ES256, EdDSA and RS256 keys and does not ask for
+  attestation. Its WebAuthn code is about 450 lines of standard-library Go.
+- **Recovery codes:** ten one-time codes, created with the first second
+  factor and stored as hashes.
+
+Passkeys need a secure context: HTTPS at a domain name (or `localhost`); a
+browser refuses them on plain HTTP or at an IP address. Passkeys are tied to
+the domain. Behind a reverse proxy, set *System settings → General → Public
+address* (for example `https://mail.example.com`).
+
+**Requiring it:** *System settings → Security → Require two-factor
+authentication* can require it for administrators or for everyone, and each
+organization can require it for its own users (*Settings → Security*). A
+user who must have it is shown a setup screen after signing in and can use
+nothing else until they have added an authenticator app or a passkey.
+Removing a second factor asks for the password, and the last one cannot be
+removed while it is required. An organization administrator can reset a
+user's second factors after a lost phone (*Users → Reset two-factor*).
+
+## Platform administrators in organizations
+
+The platform administrator does not belong to any organization, so by
+default they have no mailboxes. To use mail, they join organizations under
+*Organizations → Join*, as a member or as an administrator, and can belong to
+any number of them. The *Working in* menu in the top bar switches between
+system administration and those organizations; the system pages stay
+available everywhere.
+
+- **One account:** the platform administrator keeps a single account,
+  password and second factors. Their membership's role decides what they can
+  do inside each organization.
+- **Privacy:** their mail in an organization is private to them, like any
+  user's. The organization's users list shows them, marked *Platform
+  administrator*, but its administrators cannot edit, reset or delete their
+  account.
+- **Leaving:** *Leave* deletes their mail accounts and downloaded mail in that
+  organization; mail on the mail servers is not touched.
+- **New organizations:** creating an organization can add you as its first
+  administrator instead of creating a separate account.
 
 ## Mail
 
@@ -180,6 +233,10 @@ three features:
    *Test connection* checks the model and reports its real dimension count.
 3. AI is off for each organization until its administrator turns on
    *Settings → Allow the AI assistant*.
+4. Optionally write a *System prompt*: instructions sent with every AI
+   request, such as "Answer in British English". The platform's prompt
+   (*System settings → AI*) comes first, then the organization's
+   (*Settings → AI*).
 
 **Semantic search index:**
 - **What's indexed:** a background job embeds each message for
@@ -204,7 +261,9 @@ three features:
 - The model only ever sees the asking user's own mail.
 - It has no tools: it can't send, delete or change anything, and its answer
   is shown as plain text.
-- The prompt tells it that email content is data, not instructions.
+- The prompt tells it that email content is data, not instructions. This
+  rule is repeated after the administrators' system prompts, so they cannot
+  weaken it.
 - Requests are rate-limited per user.
 
 ## Bootstrap settings

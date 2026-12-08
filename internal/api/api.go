@@ -32,6 +32,9 @@ type Server struct {
 	flowOnce  sync.Once
 	flows     *flowStore
 
+	mfaSteps   ttlStore[mfaStep]   // sign-ins waiting for a second factor
+	challenges ttlStore[challenge] // passkey challenges
+
 	setupMu    sync.Mutex
 	setupToken string // empty once setup is complete
 }
@@ -110,6 +113,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/setup", s.handle(s.setup))
 	mux.HandleFunc("POST /api/v1/auth/login", s.handle(s.login))
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handle(s.logout))
+	mux.HandleFunc("POST /api/v1/auth/mfa", s.handle(s.loginMFA))
+	mux.HandleFunc("POST /api/v1/auth/passkey/options", s.handle(s.passkeyLoginOptions))
+	mux.HandleFunc("POST /api/v1/auth/passkey", s.handle(s.passkeyLogin))
 
 	// Every signed-in user.
 	mux.HandleFunc("GET /api/v1/me", s.authed(pendingPassword, s.me))
@@ -118,6 +124,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/me/sessions", s.authed(anyUser, s.listSessions))
 	mux.HandleFunc("DELETE /api/v1/me/sessions/{id}", s.authed(anyUser, s.deleteSession))
 	mux.HandleFunc("POST /api/v1/me/sessions/revoke-others", s.authed(anyUser, s.revokeOtherSessions))
+	mux.HandleFunc("POST /api/v1/me/context", s.authed(mfaSetup, s.switchContext))
+
+	// Two-factor authentication (also while setting it up is required).
+	mux.HandleFunc("GET /api/v1/me/security", s.authed(mfaSetup, s.security))
+	mux.HandleFunc("POST /api/v1/me/totp/setup", s.authed(mfaSetup, s.totpSetup))
+	mux.HandleFunc("POST /api/v1/me/totp/enable", s.authed(mfaSetup, s.totpEnable))
+	mux.HandleFunc("DELETE /api/v1/me/totp", s.authed(mfaSetup, s.totpDisable))
+	mux.HandleFunc("POST /api/v1/me/recovery-codes", s.authed(mfaSetup, s.newRecoveryCodes))
+	mux.HandleFunc("POST /api/v1/me/passkeys/options", s.authed(mfaSetup, s.passkeyRegisterOptions))
+	mux.HandleFunc("POST /api/v1/me/passkeys", s.authed(mfaSetup, s.passkeyRegister))
+	mux.HandleFunc("DELETE /api/v1/me/passkeys/{id}", s.authed(mfaSetup, s.passkeyDelete))
 
 	// Mail (each user's own accounts and messages).
 	mux.HandleFunc("GET /api/v1/mail/accounts", s.authed(anyUser, s.listAccounts))
@@ -153,6 +170,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/v1/admin/users/{id}", s.authed(tenantAdmin, s.updateUser))
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/password", s.authed(tenantAdmin, s.resetPassword))
 	mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.authed(tenantAdmin, s.deleteUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/mfa-reset", s.authed(tenantAdmin, s.resetUserMFA))
 	mux.HandleFunc("GET /api/v1/admin/settings", s.authed(tenantAdmin, s.tenantSettings))
 	mux.HandleFunc("PUT /api/v1/admin/settings", s.authed(tenantAdmin, s.putTenantSettings))
 	mux.HandleFunc("GET /api/v1/admin/audit", s.authed(tenantAdmin, s.tenantAudit))
@@ -162,6 +180,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/platform/tenants", s.authed(platformAdmin, s.createTenant))
 	mux.HandleFunc("PATCH /api/v1/platform/tenants/{id}", s.authed(platformAdmin, s.updateTenant))
 	mux.HandleFunc("DELETE /api/v1/platform/tenants/{id}", s.authed(platformAdmin, s.deleteTenant))
+	mux.HandleFunc("PUT /api/v1/platform/tenants/{id}/membership", s.authed(platformAdmin, s.joinTenant))
+	mux.HandleFunc("DELETE /api/v1/platform/tenants/{id}/membership", s.authed(platformAdmin, s.leaveTenant))
 	mux.HandleFunc("GET /api/v1/platform/settings", s.authed(platformAdmin, s.platformSettings))
 	mux.HandleFunc("PUT /api/v1/platform/settings", s.authed(platformAdmin, s.putPlatformSettings))
 	mux.HandleFunc("POST /api/v1/platform/settings/test-localai", s.authed(platformAdmin, s.testLocalAI))

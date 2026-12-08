@@ -22,7 +22,16 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, users)
+	// Platform administrators who joined are listed too, read-only: only
+	// they can change or end their membership.
+	var members []store.User
+	if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) (err error) {
+		members, err = tx.PlatformMembers(p.User.TenantID)
+		return err
+	}); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, append(users, members...))
 	return nil
 }
 

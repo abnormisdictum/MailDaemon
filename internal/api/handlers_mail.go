@@ -26,7 +26,8 @@ import (
 
 func mailScope(p *principal) (store.Scope, error) {
 	if p.User.Role == store.RolePlatformAdmin {
-		return store.Scope{}, forbidden("Platform administrators have no mailbox. Sign in with an organization account to use mail.")
+		return store.Scope{}, &problem{Status: http.StatusForbidden, Title: "No mailbox here",
+			Detail: "System administration has no mailboxes. Switch to an organization you belong to (top bar), or join one under Organizations.", Code: "no_mailbox"}
 	}
 	return store.UserScope(p.User.TenantID, p.User.ID), nil
 }

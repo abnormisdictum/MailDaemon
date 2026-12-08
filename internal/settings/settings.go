@@ -30,19 +30,28 @@ const (
 	Bool   Type = "bool"
 	URL    Type = "url"
 	Secret Type = "secret" // write-only, stored encrypted
+	Text   Type = "text"   // multi-line string
+	Choice Type = "choice" // one of Options
 )
+
+// Option is one allowed value of a Choice setting.
+type Option struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
 
 // Def describes one setting.
 type Def struct {
-	Key     string `json:"key"`
-	Scope   Scope  `json:"-"`
-	Group   string `json:"group"`
-	Label   string `json:"label"`
-	Help    string `json:"help"`
-	Type    Type   `json:"type"`
-	Default any    `json:"default,omitempty"`
-	Min     int    `json:"min,omitempty"` // int: minimum value; string: minimum length
-	Max     int    `json:"max,omitempty"` // int: maximum value; string: maximum length
+	Key     string   `json:"key"`
+	Scope   Scope    `json:"-"`
+	Group   string   `json:"group"`
+	Label   string   `json:"label"`
+	Help    string   `json:"help"`
+	Type    Type     `json:"type"`
+	Default any      `json:"default,omitempty"`
+	Min     int      `json:"min,omitempty"` // int: minimum value; string: minimum length
+	Max     int      `json:"max,omitempty"` // int: maximum value; string: maximum length
+	Options []Option `json:"options,omitempty"`
 }
 
 // Registry lists every setting.
@@ -50,6 +59,15 @@ var Registry = []Def{
 	{Key: "instance.name", Scope: Platform, Group: "General", Label: "Instance name",
 		Help: "Shown in the header, the browser tab and on the sign-in page.",
 		Type: String, Default: "MailDaemon", Min: 1, Max: 60},
+	{Key: "instance.public_url", Scope: Platform, Group: "General", Label: "Public address",
+		Help: "The address users open MailDaemon at, for example https://mail.example.com. Passkeys are tied to this address, so set it when MailDaemon runs behind a reverse proxy. Leave empty to use the address shown in the browser. Changing the domain makes existing passkeys stop working.",
+		Type: URL, Max: 2048},
+	{Key: "auth.require_mfa", Scope: Platform, Group: "Security", Label: "Require two-factor authentication",
+		Help: "Users who must use two-factor authentication are asked to add an authenticator app or a passkey the next time they sign in, and can do nothing else until they have. Organizations can also require it for all their users.",
+		Type: Choice, Default: "off", Options: []Option{
+			{"off", "Not required (users can turn it on themselves)"},
+			{"admins", "Required for administrators (platform and organization)"},
+			{"everyone", "Required for everyone"}}},
 	{Key: "auth.session_hours", Scope: Platform, Group: "Security", Label: "Session lifetime (hours)",
 		Help: "How long a sign-in lasts before the user must sign in again. Applies to new sign-ins.",
 		Type: Int, Default: 12, Min: 1, Max: 720},
@@ -78,6 +96,10 @@ var Registry = []Def{
 		Help: "Used for the assistant, summaries and reply drafts. Press Test connection to list the server's models. Users can pick another model in the assistant.",
 		Type: String, Max: 200},
 
+	{Key: "ai.system_prompt", Scope: Platform, Group: "AI", Label: "System prompt",
+		Help: "Instructions sent to the model with every AI request (assistant, summaries and drafts), for example \"Answer in British English. Be brief.\" Organizations can add their own instructions after these. Leave empty for none.",
+		Type: Text, Max: 4000},
+
 	{Key: "ai.embedding_model", Scope: Platform, Group: "AI", Label: "Embedding model",
 		Help: "Used for semantic search, so Ask AI finds messages by meaning, not only by matching words. For example all-MiniLM-L6-v2, which produces 384 dimensions. Leave empty to search by words only. Changing it re-indexes all mail in the background.",
 		Type: String, Max: 200},
@@ -90,6 +112,12 @@ var Registry = []Def{
 
 	{Key: "ai.enabled", Scope: Tenant, Group: "AI", Label: "Allow the AI assistant",
 		Help: "Lets this organization's users ask questions about their mail, summarize messages and draft replies with AI. Their mail text is then sent to the platform's AI server. Off by default.",
+		Type: Bool, Default: false},
+	{Key: "ai.system_prompt", Scope: Tenant, Group: "AI", Label: "System prompt",
+		Help: "Instructions sent to the model with every AI request from this organization, after the platform's own instructions, for example \"We are a law firm; use formal language.\" Leave empty for none.",
+		Type: Text, Max: 4000},
+	{Key: "auth.require_mfa", Scope: Tenant, Group: "Security", Label: "Require two-factor authentication for everyone",
+		Help: "Every user in this organization must add an authenticator app or a passkey the next time they sign in, and can do nothing else until they have. The platform may already require it for administrators or for everyone.",
 		Type: Bool, Default: false},
 }
 
@@ -277,7 +305,18 @@ func (s *Service) validate(d Def, raw json.RawMessage) (json.RawMessage, error) 
 			return nil, err
 		}
 		return json.Marshal(sealed)
-	default: // String, URL
+	case Choice:
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("Must be text.")
+		}
+		for _, o := range d.Options {
+			if o.Value == v {
+				return json.Marshal(v)
+			}
+		}
+		return nil, fmt.Errorf("Choose one of the listed options.")
+	default: // String, URL, Text
 		var v string
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, fmt.Errorf("Must be text.")

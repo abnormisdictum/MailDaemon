@@ -125,7 +125,8 @@ p { margin: 0; }
 
 .brand img { width: 24px; height: 24px; }
 
-.nav { display: flex; gap: 0.25rem; flex: 1; min-width: 0; }
+.nav { display: flex; gap: 0.25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.theme-btn { font-size: 1.3rem; line-height: 1; width: 2.2rem; padding-left: 0; padding-right: 0; }
 
 .nav a {
   padding: 0.4rem 0.75rem;
@@ -573,6 +574,39 @@ textarea:focus { outline: none; box-shadow: var(--focus); border-color: var(--ac
   .reader-tools .back { display: inline-flex; }
 }
 
+/* ---- organizations context and two-factor authentication ---- */
+
+.nav-sep { width: 1px; align-self: stretch; margin: 0.35rem 0.35rem; background: var(--border); flex: none; }
+select.context { width: auto; max-width: 16rem; padding: 0.3rem 0.5rem; font-size: 0.9rem; }
+
+.factor { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;
+  padding: 0.75rem 0; border-top: 1px solid var(--border); }
+.factor p { margin: 0.15rem 0 0; }
+.factor > button { flex: none; margin-top: 0.4rem; }
+.plain-list { list-style: none; margin: 0 0 0.5rem; padding: 0; }
+.plain-list li { display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+  padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: var(--radius); margin-top: 0.4rem; }
+.codes { columns: 2; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.05rem;
+  background: var(--surface-2); border-radius: var(--radius); padding: 0.75rem 0.75rem 0.75rem 2.25rem; }
+.codes li { padding: 0.15rem 0; }
+.qr { margin: 0.75rem 0; }
+.qr img { display: block; width: 200px; height: 200px; border-radius: 6px; image-rendering: pixelated; }
+.steps { padding-left: 1.25rem; }
+.steps li { margin-bottom: 0.6rem; }
+.or { margin-top: 1rem; text-align: center; }
+.or > span { display: block; color: var(--muted); font-size: 0.85rem; margin-bottom: 0.75rem; }
+.or .result { margin-top: 0.5rem; }
+.alt-methods { display: flex; flex-wrap: wrap; gap: 0.25rem; justify-content: center; margin-top: 1rem; }
+
+.auth .card .card { border: 0; padding: 0; box-shadow: none; background: none; margin-top: 1rem; }
+
+/* A platform administrator working in an organization has two groups of
+   pages; they get a row of their own. */
+.crowded .topbar-inner { height: auto; flex-wrap: wrap; padding-top: 0.6rem; gap: 0.5rem 1rem; }
+.crowded select.context { margin-right: auto; }
+.crowded .nav { order: 3; flex-basis: 100%; padding-bottom: 0.5rem; }
+.topbar-actions > * { flex: none; }
+
 /* ---- small screens ---- */
 
 @media (max-width: 760px) {
@@ -580,6 +614,9 @@ textarea:focus { outline: none; box-shadow: var(--focus); border-color: var(--ac
   .brand { flex: 1; }
   .nav { order: 3; flex-basis: 100%; overflow-x: auto; padding-bottom: 0.5rem; }
   .user-link { max-width: 9rem; }
+  select.context { order: 2; max-width: 100%; }
+  .nav-sep { margin: 0.35rem 0.15rem; }
+  .codes { columns: 1; }
   .grid-2 { grid-template-columns: 1fr; }
 
   /* Tables become cards. */

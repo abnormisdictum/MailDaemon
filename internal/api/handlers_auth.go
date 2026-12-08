@@ -192,6 +192,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	wrong := badRequest("", "The email or password is wrong.")
+	var second *store.User // set when a second factor is needed
 	err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) error {
 		u, err := tx.UserByEmail(email)
 		if errors.Is(err, store.ErrNotFound) {
@@ -206,7 +207,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		if u.Disabled || u.TenantDisabled {
 			return forbidden("This account is disabled. Contact your administrator.")
 		}
-		if err := s.audit(tx, r, u, u.TenantID, "auth.login", ""); err != nil {
+		if u.HasMFA() {
+			second = u
+			return nil
+		}
+		if err := s.audit(tx, r, u, u.TenantID, "auth.login", "With password"); err != nil {
 			return err
 		}
 		return s.startSession(w, r, tx, u)
@@ -226,6 +231,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.limiter.Reset(emailKey)
+	if second != nil {
+		return s.startMFA(w, second)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	return nil
 }
@@ -251,7 +259,19 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": p.User, "min_password_length": minLen})
+	out := map[string]any{"user": p.User, "min_password_length": minLen,
+		"platform_admin": p.platformAdmin(), "mfa_required": p.MFARequired, "mfa_policy": p.MFAPolicy}
+	if p.platformAdmin() {
+		var list []store.Membership
+		if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) (err error) {
+			list, err = tx.AdminMemberships(p.Real.ID)
+			return err
+		}); err != nil {
+			return err
+		}
+		out["memberships"], out["context"] = list, p.Session.Context
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -269,12 +289,12 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.store.Tx(r.Context(), p.scope(), func(tx *store.Tx) error {
+	if err := s.store.Tx(r.Context(), p.selfScope(), func(tx *store.Tx) error {
 		return tx.UpdateUserName(p.User.ID, name)
 	}); err != nil {
 		return err
 	}
-	p.User.Name = name
+	p.User.Name, p.Real.Name = name, name
 	writeJSON(w, http.StatusOK, map[string]any{"user": p.User})
 	return nil
 }
@@ -306,14 +326,14 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	err = s.store.Tx(r.Context(), p.scope(), func(tx *store.Tx) error {
+	err = s.store.Tx(r.Context(), p.selfScope(), func(tx *store.Tx) error {
 		if err := tx.SetPassword(p.User.ID, hash, false); err != nil {
 			return err
 		}
 		if err := tx.DeleteUserSessions(p.User.ID, p.Session.ID); err != nil {
 			return err
 		}
-		return s.audit(tx, r, p.User, p.User.TenantID, "user.password_changed", "Changed own password; other sessions signed out")
+		return s.audit(tx, r, p.Real, p.Real.TenantID, "user.password_changed", "Changed own password; other sessions signed out")
 	})
 	if err != nil {
 		return err
@@ -333,7 +353,7 @@ type sessionView struct {
 func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
 	var list []store.Session
-	if err := s.store.Tx(r.Context(), p.scope(), func(tx *store.Tx) (err error) {
+	if err := s.store.Tx(r.Context(), p.selfScope(), func(tx *store.Tx) (err error) {
 		list, err = tx.ListSessions(p.User.ID)
 		return err
 	}); err != nil {
@@ -353,7 +373,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {
 	if id == p.Session.ID {
 		return badRequest("", "To end this session, sign out instead.")
 	}
-	err := s.store.Tx(r.Context(), p.scope(), func(tx *store.Tx) error {
+	err := s.store.Tx(r.Context(), p.selfScope(), func(tx *store.Tx) error {
 		return tx.DeleteSession(id, p.User.ID)
 	})
 	if errors.Is(err, store.ErrNotFound) || isBadUUID(err) {
@@ -368,7 +388,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) revokeOtherSessions(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
-	if err := s.store.Tx(r.Context(), p.scope(), func(tx *store.Tx) error {
+	if err := s.store.Tx(r.Context(), p.selfScope(), func(tx *store.Tx) error {
 		return tx.DeleteUserSessions(p.User.ID, p.Session.ID)
 	}); err != nil {
 		return err
