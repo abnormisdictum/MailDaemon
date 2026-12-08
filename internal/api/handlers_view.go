@@ -46,6 +46,49 @@ type viewInfo struct {
 type messageView struct {
 	*store.MessageDetail
 	View viewInfo `json:"view"`
+	// Viewable maps part ids to how the reader can show them without a
+	// download: "image", "pdf" or "text".
+	Viewable map[string]string `json:"viewable"`
+}
+
+// viewKind says how a part can be shown in the browser, judged by its type
+// and file name; viewPart checks the bytes before serving them.
+func viewKind(p store.PartRow) string {
+	ct := strings.ToLower(p.ContentType)
+	ext := strings.ToLower(p.Filename)
+	if i := strings.LastIndexByte(ext, '.'); i >= 0 {
+		ext = ext[i:]
+	} else {
+		ext = ""
+	}
+	switch {
+	case p.Multipart:
+		return ""
+	case inlineTypes[normalizeImageType(ct)]:
+		return "image"
+	case ct == "application/pdf" || ct == "application/x-pdf":
+		return "pdf"
+	case ct == "text/plain" || ct == "text/csv" || ct == "text/markdown" || ct == "text/x-markdown" ||
+		ct == "text/x-log" || ct == "text/tab-separated-values":
+		return "text"
+	case ct == "application/octet-stream" || ct == "":
+		switch ext {
+		case ".pdf":
+			return "pdf"
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp":
+			return "image"
+		case ".txt", ".csv", ".log", ".md":
+			return "text"
+		}
+	}
+	return ""
+}
+
+func normalizeImageType(ct string) string {
+	if ct == "image/jpg" || ct == "image/pjpeg" {
+		return "image/jpeg"
+	}
+	return ct
 }
 
 // bodyParts finds the displayed HTML part and the text part's type.
@@ -85,7 +128,12 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
-	v := messageView{MessageDetail: d, View: viewInfo{Format: "text"}}
+	v := messageView{MessageDetail: d, View: viewInfo{Format: "text"}, Viewable: map[string]string{}}
+	for _, p := range d.Parts {
+		if k := viewKind(p); k != "" {
+			v.Viewable[p.ID] = k
+		}
+	}
 	htmlID, textType := bodyParts(d)
 	switch {
 	case htmlID != "":
@@ -161,17 +209,14 @@ func (s *Server) partInline(w http.ResponseWriter, r *http.Request) error {
 	}); err != nil {
 		return err
 	}
-	if ctype == "image/jpg" || ctype == "image/pjpeg" {
-		ctype = "image/jpeg"
-	}
+	ctype = normalizeImageType(ctype)
 	if !inlineTypes[ctype] {
 		return notFound()
 	}
 	sandboxHeaders(w)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	_, err := w.Write(data)
+	_, err := w.Write(data) // Cache-Control: no-store (set for all API responses)
 	return err
 }
 
@@ -283,7 +328,6 @@ func (s *Server) mailProxy(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	sandboxHeaders(w)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if kind == "css" {
 		if ctype != "text/css" && ctype != "text/plain" && ctype != "" {
 			return notFound()
@@ -307,5 +351,79 @@ func (s *Server) mailProxy(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	_, err = w.Write(body)
+	return err
+}
+
+// viewPart shows an attachment in the browser instead of downloading it:
+// images and text in a sandbox, PDFs in the browser's own PDF viewer. The
+// response is marked inline (never "save as") and no-store, so the browser
+// keeps it in memory only and writes nothing to disk or to Downloads.
+func (s *Server) viewPart(w http.ResponseWriter, r *http.Request) error {
+	var d *store.MessageDetail
+	var part store.PartRow
+	var data []byte
+	var text string
+	err := s.withMail(r, func(tx *store.Tx) error {
+		var err error
+		if data, _, _, err = tx.PartContent(r.PathValue("id")); err != nil {
+			return err
+		}
+		if d, err = tx.MessageByPart(r.PathValue("id")); err != nil {
+			return err
+		}
+		for _, p := range d.Parts {
+			if p.ID == r.PathValue("id") {
+				part = p
+			}
+		}
+		if viewKind(part) == "text" {
+			text, err = tx.PartText(part.ID)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	h := w.Header()
+	name := safeFilename(part.Filename, "attachment")
+	h.Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": name}))
+	h.Set("X-Frame-Options", "SAMEORIGIN")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+
+	switch viewKind(part) {
+	case "image":
+		ctype := normalizeImageType(strings.ToLower(part.ContentType))
+		// Trust the bytes, not the label: what is not recognizably an image
+		// (AVIF, which Go cannot detect, aside) is not shown.
+		sniff := http.DetectContentType(data)
+		switch {
+		case inlineTypes[sniff]:
+			ctype = sniff
+		case ctype == "image/avif" && sniff == "application/octet-stream":
+		default:
+			return notFound()
+		}
+		h.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox")
+		h.Set("Content-Type", ctype)
+	case "pdf":
+		if !strings.Contains(string(data[:min(len(data), 1024)]), "%PDF-") { // the header may follow some junk
+			return notFound()
+		}
+		// The browser's PDF viewer needs plugins and its own scripts, so no
+		// sandbox here: a PDF cannot reach this page's scripts or cookies.
+		h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		h.Set("Content-Type", "application/pdf")
+	case "text":
+		if text == "" {
+			text = string(data)
+		}
+		data = []byte(text)
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox")
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+	default:
+		return notFound()
+	}
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	_, err = w.Write(data)
 	return err
 }

@@ -210,6 +210,61 @@ export async function mailView(main) {
     drawReader(m);
   }
 
+  // ---- attachment viewer ----
+
+  // openViewer shows attachments inside MailDaemon: images and text as they
+  // are, PDFs in the browser's PDF viewer. Nothing is saved: the server
+  // marks the content inline and not to be stored, and the browser keeps it
+  // in memory only. Arrow keys move between the viewable attachments.
+  function openViewer(list, start, kinds) {
+    let index = Math.max(0, list.findIndex((x) => x.id === start.id));
+    openDialog("Attachment", (close) => {
+      const title = h("span", { class: "viewer-title" });
+      const counter = h("span", { class: "muted small" });
+      const stage = h("div", { class: "viewer-stage" });
+      const prev = h("button", { type: "button", class: "small", "aria-label": "Previous attachment", onclick: () => go(-1) }, "←");
+      const next = h("button", { type: "button", class: "small", "aria-label": "Next attachment", onclick: () => go(1) }, "→");
+      const download = h("a", { class: "btn small", download: "" }, "Download");
+
+      function show() {
+        const p = list[index];
+        const url = `/api/v1/mail/parts/${p.id}/view`;
+        title.textContent = p.filename || `Part ${p.path}`;
+        counter.textContent = list.length > 1 ? `${index + 1} of ${list.length}` : "";
+        prev.hidden = next.hidden = list.length < 2;
+        download.href = `/api/v1/mail/parts/${p.id}/content`;
+        const kind = kinds[p.id];
+        if (kind === "image") {
+          const img = h("img", { src: url, alt: p.filename || "Attached image", class: "fit" });
+          img.addEventListener("click", () => img.classList.toggle("fit"));
+          img.title = "Click to switch between fit to window and actual size";
+          img.addEventListener("error", () => stage.replaceChildren(h("p", { class: "result bad" }, "This image cannot be shown. Download it instead.")));
+          stage.replaceChildren(img);
+        } else if (kind === "pdf") {
+          stage.replaceChildren(h("iframe", { src: url, title: p.filename || "PDF document", class: "viewer-frame" }));
+        } else {
+          stage.replaceChildren(h("iframe", { src: url, title: p.filename || "Text", class: "viewer-frame text", sandbox: "" }));
+        }
+      }
+      function go(d) { index = (index + d + list.length) % list.length; show(); }
+      const keys = (e) => {
+        if (e.target.closest && e.target.closest("input, textarea")) return;
+        if (e.key === "ArrowLeft" && list.length > 1) { e.preventDefault(); go(-1); }
+        if (e.key === "ArrowRight" && list.length > 1) { e.preventDefault(); go(1); }
+      };
+      setTimeout(() => {
+        const dlg = stage.closest("dialog");
+        dlg.addEventListener("keydown", keys);
+        dlg.querySelector(".dialog-head h2").replaceChildren(title, " ", counter);
+      }, 0);
+      show();
+      return h("div", { class: "viewer" },
+        stage,
+        h("div", { class: "viewer-tools" }, prev, next, h("span", { class: "grow" }), download,
+          h("button", { type: "button", class: "small", onclick: close }, "Close")));
+    }, "viewer");
+  }
+
   // ---- message body: HTML, Markdown or plain text ----
 
   // bodyView shows the message in the best available form, with a switch to
@@ -339,10 +394,22 @@ export async function mailView(main) {
         bodyView(m),
         attachments.length ? h("div", { class: "attachments" },
           h("h3", { class: "subhead" }, `Attachments (${attachments.length})`),
-          attachments.map((p) => h("div", { class: "attachment" },
-            h("div", null, h("div", { class: "cell-main" }, p.filename || `Part ${p.path}`),
-              h("div", { class: "cell-sub" }, `${p.content_type} · ${fmtSize(p.content_size)}`)),
-            h("a", { class: "btn small", href: `/api/v1/mail/parts/${p.id}/content`, download: "" }, "Download")))) : null,
+          attachments.map((p) => {
+            const kind = m.viewable?.[p.id];
+            const name = p.filename || `Part ${p.path}`;
+            const open = () => openViewer(attachments.filter((x) => m.viewable?.[x.id]), p, m.viewable);
+            return h("div", { class: "attachment" },
+              kind === "image"
+                ? h("button", { type: "button", class: "thumb", onclick: open, "aria-label": `View ${name}` },
+                  h("img", { src: `/api/v1/mail/parts/${p.id}/view`, alt: "", loading: "lazy" }))
+                : h("span", { class: "thumb file", "aria-hidden": "true" }, kind === "pdf" ? "PDF" : kind === "text" ? "TXT" : "FILE"),
+              h("div", { class: "attachment-name" },
+                kind ? h("button", { type: "button", class: "link cell-main", onclick: open }, name) : h("div", { class: "cell-main" }, name),
+                h("div", { class: "cell-sub" }, `${p.content_type} · ${fmtSize(p.content_size)}`)),
+              h("div", { class: "toolbar" },
+                kind ? h("button", { type: "button", class: "small primary", onclick: open }, "Open") : null,
+                h("a", { class: "btn small", href: `/api/v1/mail/parts/${p.id}/content`, download: "" }, "Download")));
+          })) : null,
         h("details", { class: "details" },
           h("summary", null, `All headers (${rootHeaders.length})`),
           h("table", { class: "kv" }, h("tbody", null, rootHeaders.map((x) =>

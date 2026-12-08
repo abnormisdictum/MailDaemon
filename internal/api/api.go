@@ -162,6 +162,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/mail/messages/{id}/raw", s.authed(anyUser, s.rawMessage))
 	mux.HandleFunc("GET /api/v1/mail/parts/{id}/content", s.authed(anyUser, s.partContent))
 	mux.HandleFunc("GET /api/v1/mail/parts/{id}/inline", s.authed(anyUser, s.partInline))
+	mux.HandleFunc("GET /api/v1/mail/parts/{id}/view", s.authed(anyUser, s.viewPart))
 	mux.HandleFunc("GET /api/v1/mail/messages/{id}/html", s.authed(anyUser, s.messageHTML))
 	mux.HandleFunc("GET /api/v1/mail/proxy", s.authed(anyUser, s.mailProxy))
 	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.slow(4*time.Minute, s.sendMessage)))

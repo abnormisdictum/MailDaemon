@@ -607,6 +607,15 @@ func (t *Tx) PartContent(partID string) (content []byte, filename, contentType s
 	return c, filename, contentType, mapErr(err)
 }
 
+// MessageByPart loads the message a part belongs to.
+func (t *Tx) MessageByPart(partID string) (*MessageDetail, error) {
+	var id string
+	if err := t.queryRow(`SELECT message_id FROM message_parts WHERE id = $1`, partID).Scan(&id); err != nil {
+		return nil, mapErr(err)
+	}
+	return t.MessageByID(id)
+}
+
 // PartText returns a text part's content as UTF-8.
 func (t *Tx) PartText(partID string) (string, error) {
 	var s string

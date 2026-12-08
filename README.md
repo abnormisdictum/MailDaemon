@@ -72,7 +72,7 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Organization | `/admin/users…` (incl. `/mfa-reset`), `/admin/settings`, `/admin/audit` | Organization administrators |
 | Platform | `/platform/tenants…` (incl. `/membership`), `/platform/settings…`, `/platform/audit` | Platform administrators |
 | AI | `/ai/status`, `/ai/models`, `/ai/ask`, `/ai/summarize`, `/ai/draft` | Users whose organization allows AI |
-| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`, `/html`), `/mail/parts/{id}/content\|inline`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
+| Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes`, `/mail/messages…` (incl. `DELETE ?from=maildaemon\|server`, `/move`, `/html`), `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
 
 Security measures:
 
@@ -174,6 +174,18 @@ others: **HTML**, **Formatted** (Markdown) or **Plain text**.
   used by anyone else or for other URLs. It only connects to public
   addresses, so it can't reach your LAN. It only returns raster images and
   sanitized CSS (no SVG), up to 10 MB.
+
+**Attachments:** images show as thumbnails. Images, PDFs and text files
+(`.txt`, `.csv`, `.log`, `.md`) open in a viewer window inside MailDaemon;
+the arrow keys move between them. PDFs use the browser's built-in PDF
+viewer. Nothing is downloaded to view them:
+- The server sends them marked *inline*, so the browser never offers to save
+  them and nothing goes to the Downloads folder.
+- They are also marked `no-store`, so the browser keeps them in memory only
+  and writes nothing to its disk cache.
+- The bytes are checked before anything is shown. A file labelled as an
+  image that is not one, HTML and SVG are not displayed, and text is always
+  shown as plain text.
 
 **Markdown:** messages sent as `text/markdown`, or plain text that looks like
 Markdown, are shown formatted. That covers headings, emphasis, lists,
