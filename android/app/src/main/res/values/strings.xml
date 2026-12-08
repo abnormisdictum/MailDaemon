@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MailDaemon</string>
+    <string name="channel_mail">New mail</string>
+    <string name="channel_mail_desc">A notification for each new message in your inboxes</string>
+    <string name="channel_important">Important mail</string>
+    <string name="channel_important_desc">New messages that are starred or marked important</string>
+    <string name="channel_status">Status</string>
+    <string name="channel_status_desc">Test notifications and notices from MailDaemon</string>
+</resources>

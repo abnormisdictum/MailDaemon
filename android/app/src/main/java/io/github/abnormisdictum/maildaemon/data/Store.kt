@@ -1,0 +1,109 @@
+package io.github.abnormisdictum.maildaemon.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Settings of this installation. The session cookie is kept encrypted with
+ * a key in the Android Keystore, which never leaves the device; app data
+ * is also excluded from backups (see data_extraction_rules.xml).
+ */
+class AppStore(context: Context) {
+    private val prefs = context.getSharedPreferences("maildaemon", Context.MODE_PRIVATE)
+
+    var serverUrl: String
+        get() = prefs.getString("server_url", "") ?: ""
+        set(v) = prefs.edit().putString("server_url", v).apply()
+
+    var allowHttp: Boolean
+        get() = prefs.getBoolean("allow_http", false)
+        set(v) = prefs.edit().putBoolean("allow_http", v).apply()
+
+    var session: String?
+        get() = prefs.getString("session", null)?.let { decrypt(it) }
+        set(v) {
+            if (v == null) prefs.edit().remove("session").apply()
+            else prefs.edit().putString("session", encrypt(v)).apply()
+        }
+
+    var lastEmail: String
+        get() = prefs.getString("last_email", "") ?: ""
+        set(v) = prefs.edit().putString("last_email", v).apply()
+
+    /** Notifications: wanted by the user, and the server's id for this phone. */
+    var pushWanted: Boolean
+        get() = prefs.getBoolean("push_wanted", false)
+        set(v) = prefs.edit().putBoolean("push_wanted", v).apply()
+
+    var pushOnlyImportant: Boolean
+        get() = prefs.getBoolean("push_only_important", false)
+        set(v) = prefs.edit().putBoolean("push_only_important", v).apply()
+
+    var pushDeviceId: String
+        get() = prefs.getString("push_device_id", "") ?: ""
+        set(v) = prefs.edit().putString("push_device_id", v).apply()
+
+    var pushStatus: String
+        get() = prefs.getString("push_status", "") ?: ""
+        set(v) = prefs.edit().putString("push_status", v).apply()
+
+    /**
+     * The endpoint and keys the distributor gave, as JSON (PushRegistration),
+     * so the phone can be registered again after signing in.
+     */
+    var pushEndpoint: String
+        get() = prefs.getString("push_endpoint", "") ?: ""
+        set(v) = prefs.edit().putString("push_endpoint", v).apply()
+
+    /** The secret of a single sign-on in progress (see Api.ssoStart). */
+    var ssoVerifier: String
+        get() = prefs.getString("sso_verifier", "") ?: ""
+        set(v) = prefs.edit().putString("sso_verifier", v).apply()
+
+    fun signOut() {
+        prefs.edit().remove("session").remove("push_device_id").remove("sso_verifier").apply()
+    }
+
+    // ---- encryption with a Keystore key ----
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    private fun encrypt(plain: String): String {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        val out = c.iv + c.doFinal(plain.toByteArray())
+        return Base64.encodeToString(out, Base64.NO_WRAP)
+    }
+
+    private fun decrypt(sealed: String): String? = try {
+        val raw = Base64.decode(sealed, Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw, 0, 12))
+        String(c.doFinal(raw, 12, raw.size - 12))
+    } catch (e: Exception) {
+        null // the key was lost (for example after a device restore): sign in again
+    }
+
+    private companion object {
+        const val KEY_ALIAS = "maildaemon-session"
+    }
+}
