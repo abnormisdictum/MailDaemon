@@ -29,6 +29,23 @@ function loadCollapsed() {
 
 const ROLE_ORDER = { inbox: 0, drafts: 1, sent: 2, archive: 3, junk: 4, trash: 5, "": 6 };
 
+const LIST_PREFS = "md-list-prefs";
+
+// The list's sort order and "show" filter are remembered in this browser.
+function loadListPrefs() {
+  const prefs = { show: "", sort: "date-desc", from: "", since: "", until: "" };
+  try {
+    const saved = JSON.parse(localStorage.getItem(LIST_PREFS) || "{}");
+    if (/^(date|from|subject|size)-(asc|desc)$/.test(saved.sort)) prefs.sort = saved.sort;
+    if (["", "unread", "read", "attachments"].includes(saved.show)) prefs.show = saved.show;
+  } catch { /* defaults */ }
+  return prefs;
+}
+
+function saveListPrefs(f) {
+  try { localStorage.setItem(LIST_PREFS, JSON.stringify({ sort: f.sort, show: f.show })); } catch { /* per-session only */ }
+}
+
 export async function mailView(main) {
   const st = {
     accounts: [], mailboxes: [], mailbox: null, q: "",
@@ -36,6 +53,11 @@ export async function mailView(main) {
     ai: { available: false, reason: "", model: "" }, aiModels: null, aiHistory: [],
     collapsed: new Set(loadCollapsed()),
     allowRemote: new Set(), // messages whose remote images the user allowed, until the page reloads
+    total: 0,
+    filter: loadListPrefs(), // show, sort, from, since, until
+    sel: new Set(), // selected message ids
+    selAll: false,  // every message matching the filter is selected, loaded or not
+    lastClicked: -1,
   };
   const sidebar = h("aside", { class: "mail-side", "aria-label": "Folders" });
   const listPane = h("section", { class: "mail-list", "aria-label": "Messages" });
@@ -79,7 +101,7 @@ export async function mailView(main) {
     return h("button", {
       type: "button", class: "folder" + (st.mailbox === id ? " active" : ""), title: title || name,
       "aria-current": st.mailbox === id ? "true" : null,
-      onclick: () => { st.mailbox = id; st.q = ""; drawSidebar(); loadList(); },
+      onclick: () => { st.mailbox = id; st.q = ""; search.value = ""; clearSelection(); drawSidebar(); loadList(); },
     }, h("span", { class: "folder-name" }, name), unread ? h("span", { class: "count" }, String(unread)) : null);
   }
 
@@ -138,31 +160,152 @@ export async function mailView(main) {
     }, delay);
   }
 
-  // ---- message list ----
+  // ---- message list: search, filters, sort, selection ----
+
+  const SORTS = [
+    ["date-desc", "Newest first"], ["date-asc", "Oldest first"],
+    ["from-asc", "Sender A–Z"], ["from-desc", "Sender Z–A"],
+    ["subject-asc", "Subject A–Z"], ["subject-desc", "Subject Z–A"],
+    ["size-desc", "Largest first"], ["size-asc", "Smallest first"],
+  ];
+  const SHOWS = [["", "All messages"], ["unread", "Unread"], ["read", "Read"], ["attachments", "With attachments"]];
 
   const search = h("input", { type: "search", placeholder: "Search subject, sender or text", "aria-label": "Search mail" });
   let searchTimer;
   search.addEventListener("input", () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { st.q = search.value.trim(); loadList(); }, 300);
+    searchTimer = setTimeout(() => { st.q = search.value.trim(); clearSelection(); loadList(); }, 300);
   });
-  const rows = h("div", { class: "rows" });
+  const toolbar = h("div", { class: "list-bar" });
+  const filterRow = h("div", { class: "list-filters" });
+  const rows = h("div", { class: "rows", role: "list" });
   const more = h("div", { class: "more" });
 
+  // listQuery is the current folder, search and filters as query parameters
+  // (also used to select every matching message for a bulk action).
+  function listQuery() {
+    const f = st.filter;
+    const [sort, order] = f.sort.split("-");
+    const q = { mailbox: st.mailbox || "", q: st.q, sort, order };
+    if (f.show === "unread") q.unread = "1";
+    if (f.show === "read") q.unread = "0";
+    if (f.show === "attachments") q.attachments = "1";
+    if (f.from) q.from = f.from;
+    if (f.since) q.since = f.since;
+    if (f.until) q.until = f.until;
+    return q;
+  }
+  const filtering = () => !!(st.q || st.filter.show || st.filter.from || st.filter.since || st.filter.until);
+
   async function loadList(keep = false) {
-    const params = new URLSearchParams({ mailbox: st.mailbox || "", q: st.q });
-    const r = await api("GET", `/mail/messages?${params}`);
+    const r = await api("GET", `/mail/messages?${new URLSearchParams(listQuery())}`);
     st.messages = r.messages;
     st.next = r.next;
+    st.total = r.total ?? r.messages.length;
+    const visible = new Set(st.messages.map((m) => m.id));
+    if (!st.selAll) st.sel = new Set([...st.sel].filter((id) => visible.has(id)));
     if (!keep) rows.scrollTop = 0;
     drawList();
   }
 
   async function loadMore() {
-    const params = new URLSearchParams({ mailbox: st.mailbox || "", q: st.q, before: st.next });
-    const r = await api("GET", `/mail/messages?${params}`);
+    const r = await api("GET", `/mail/messages?${new URLSearchParams({ ...listQuery(), after: st.next })}`);
     st.messages = st.messages.concat(r.messages);
     st.next = r.next;
+    if (st.selAll) r.messages.forEach((m) => st.sel.add(m.id));
+    drawList();
+  }
+
+  function setFilter(changes) {
+    Object.assign(st.filter, changes);
+    saveListPrefs(st.filter);
+    clearSelection();
+    loadList().catch((err) => toast(err.message, "bad"));
+  }
+
+  function clearSelection() {
+    st.sel.clear();
+    st.selAll = false;
+    st.lastClicked = -1;
+  }
+
+  const selectedCount = () => (st.selAll ? st.total : st.sel.size);
+
+  function drawToolbar() {
+    const n = selectedCount();
+    const allLoaded = st.messages.length > 0 && st.messages.every((m) => st.sel.has(m.id));
+    const box = h("input", { type: "checkbox", class: "select-all", "aria-label": n ? "Clear the selection" : "Select all loaded messages",
+      title: n ? "Clear the selection" : "Select all loaded messages", checked: n > 0 });
+    box.indeterminate = n > 0 && !allLoaded;
+    box.addEventListener("change", () => {
+      if (n) clearSelection();
+      else st.messages.forEach((m) => st.sel.add(m.id));
+      drawList();
+    });
+
+    if (!n) {
+      const sel = (label, value, options, onchange) => {
+        const el = h("select", { class: "small-select", "aria-label": label, title: label },
+          options.map(([v, l]) => h("option", { value: v }, l)));
+        el.value = value;
+        el.addEventListener("change", () => onchange(el.value));
+        return el;
+      };
+      const extra = !!(st.filter.from || st.filter.since || st.filter.until);
+      toolbar.replaceChildren(box,
+        sel("Show", st.filter.show, SHOWS, (v) => setFilter({ show: v })),
+        sel("Sort", st.filter.sort, SORTS, (v) => setFilter({ sort: v })),
+        h("button", { type: "button", class: "small" + (extra || st.filtersOpen ? " active" : ""), "aria-expanded": st.filtersOpen ? "true" : "false",
+          onclick: () => { st.filtersOpen = !st.filtersOpen; drawList(); } }, extra ? "Filters •" : "Filters"),
+        h("span", { class: "list-count muted small" }, `${st.total.toLocaleString()} ${st.total === 1 ? "message" : "messages"}`));
+    } else {
+      const ids = () => (st.selAll ? null : [...st.sel]);
+      toolbar.replaceChildren(...[box,
+        h("span", { class: "sel-count" }, `${n.toLocaleString()} selected`),
+        h("button", { type: "button", class: "small", onclick: () => bulk("seen") }, "Mark read"),
+        h("button", { type: "button", class: "small", onclick: () => bulk("unseen") }, "Mark unread"),
+        bulkMove(ids()),
+        h("button", { type: "button", class: "small danger", onclick: bulkDelete }, "Delete"),
+        allLoaded && !st.selAll && st.total > st.messages.length
+          ? h("button", { type: "button", class: "small link-btn", onclick: () => { st.selAll = true; drawList(); } },
+            `Select all ${st.total.toLocaleString()}`)
+          : null].filter(Boolean));
+    }
+
+    if (st.filtersOpen && !n) {
+      const date = (label, key) => {
+        const el = h("input", { type: "date", value: st.filter[key], "aria-label": label });
+        el.addEventListener("change", () => setFilter({ [key]: el.value }));
+        return h("label", { class: "inline-field" }, label, el);
+      };
+      const from = h("input", { type: "search", value: st.filter.from, placeholder: "Name or address", "aria-label": "From" });
+      let t;
+      from.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => setFilter({ from: from.value.trim() }), 400); });
+      filterRow.hidden = false;
+      filterRow.replaceChildren(h("label", { class: "inline-field" }, "From", from), date("Since", "since"), date("Until", "until"),
+        h("button", { type: "button", class: "small ghost", onclick: () => { st.filtersOpen = false; setFilter({ show: "", from: "", since: "", until: "" }); } },
+          "Clear filters"));
+    } else {
+      filterRow.hidden = true;
+    }
+  }
+
+  // Escape clears the selection (when no dialog is open).
+  const onKey = (e) => {
+    if (!main.isConnected) { document.removeEventListener("keydown", onKey); return; }
+    if (e.key === "Escape" && selectedCount() && !document.querySelector("dialog[open]")) { clearSelection(); drawList(); }
+  };
+  document.addEventListener("keydown", onKey);
+
+  function onRowCheck(e, m, index) {
+    if (st.selAll) { st.selAll = false; }
+    const on = e.target.checked;
+    if (e.shiftKey && st.lastClicked >= 0) {
+      const [a, b] = [Math.min(st.lastClicked, index), Math.max(st.lastClicked, index)];
+      st.messages.slice(a, b + 1).forEach((x) => (on ? st.sel.add(x.id) : st.sel.delete(x.id)));
+    } else if (on) st.sel.add(m.id);
+    else st.sel.delete(m.id);
+    st.lastClicked = index;
     drawList();
   }
 
@@ -176,19 +319,101 @@ export async function mailView(main) {
       layout.classList.remove("reading");
       return;
     }
-    if (!listPane.contains(search)) listPane.replaceChildren(h("div", { class: "list-tools" }, search), rows, more);
-    rows.replaceChildren(...(st.messages.length ? st.messages.map((m) => h("button", {
-      type: "button",
-      class: "row" + (m.seen ? "" : " unseen") + (st.open && st.open.id === m.id ? " active" : ""),
-      onclick: () => openMessage(m.id),
-    },
-      h("div", { class: "row-top" },
-        h("span", { class: "row-from" }, m.from_name || m.from_address || "(no sender)"),
-        h("span", { class: "row-date" }, fmtShort(m.date))),
-      h("div", { class: "row-subject" }, m.subject || "(no subject)", m.has_attachments ? badge("Attachment") : null),
-      h("div", { class: "row-snippet" }, m.snippet))) : [h("p", { class: "muted empty-list" },
-        st.q ? "No messages match the search." : "No messages in this folder yet.")]));
-    more.replaceChildren(st.next ? h("button", { class: "block", onclick: loadMore }, "Load older messages") : "");
+    if (!listPane.contains(search)) {
+      listPane.replaceChildren(h("div", { class: "list-tools" }, search, toolbar, filterRow), rows, more);
+    }
+    drawToolbar();
+    const selecting = selectedCount() > 0;
+    rows.classList.toggle("selecting", selecting);
+    rows.replaceChildren(...(st.messages.length ? st.messages.map((m, i) => {
+      const checked = st.selAll || st.sel.has(m.id);
+      const box = h("input", { type: "checkbox", checked, "aria-label": `Select “${m.subject || "(no subject)"}”` });
+      box.addEventListener("click", (e) => onRowCheck(e, m, i));
+      return h("div", { role: "listitem",
+        class: "row" + (m.seen ? "" : " unseen") + (st.open && st.open.id === m.id ? " active" : "") + (checked ? " checked" : "") },
+        h("label", { class: "row-check", title: "Select (Shift-click selects a range)" }, box),
+        h("button", { type: "button", class: "row-open", onclick: (e) => {
+          if (selecting && !e.ctrlKey && !e.metaKey) { box.checked = !box.checked; onRowCheck({ target: box, shiftKey: e.shiftKey }, m, i); return; }
+          openMessage(m.id);
+        } },
+          h("div", { class: "row-top" },
+            h("span", { class: "row-from" }, m.from_name || m.from_address || "(no sender)"),
+            h("span", { class: "row-date" }, st.filter.sort.startsWith("size") ? fmtSize(m.size) : fmtShort(m.date))),
+          h("div", { class: "row-subject" }, m.subject || "(no subject)", m.has_attachments ? badge("Attachment") : null),
+          h("div", { class: "row-snippet" }, m.snippet)));
+    }) : [h("p", { class: "muted empty-list" },
+        filtering() ? "No messages match the search or filters." : "No messages in this folder yet.")]));
+    more.replaceChildren(st.next ? h("button", { class: "block", onclick: loadMore }, "Load more messages") : "");
+  }
+
+  // ---- bulk actions ----
+
+  function bulkTarget() {
+    return st.selAll ? { filter: listQuery() } : { ids: [...st.sel] };
+  }
+
+  async function bulk(action, extra = {}, verb) {
+    const n = selectedCount();
+    const r = await api("POST", "/mail/messages/bulk", { ...bulkTarget(), action, ...extra });
+    const done = verb || { seen: "marked as read", unseen: "marked as unread" }[action];
+    let msg = `${r.done.toLocaleString()} of ${n.toLocaleString()} ${n === 1 ? "message" : "messages"} ${done}.`;
+    if (r.failed.length) msg += ` ${r.failed.length} could not be changed: ${r.failed[0].reason}`;
+    toast(msg, r.failed.length ? "bad" : "ok");
+    const affected = new Set(st.selAll ? st.messages.map((m) => m.id) : st.sel);
+    if (st.open && affected.has(st.open.id) && (action === "move" || action === "delete")) {
+      st.open = null;
+      layout.classList.remove("reading");
+      reader.replaceChildren(h("p", { class: "muted empty-list" }, "Select a message to read it."));
+    }
+    clearSelection();
+    await Promise.all([loadList(true), loadSidebar()]);
+  }
+
+  function bulkMove(ids) {
+    // Folders on the server of the accounts the selection comes from.
+    const accounts = new Set(ids ? st.messages.filter((m) => st.sel.has(m.id)).map((m) => m.account_id) : st.accounts.map((a) => a.id));
+    const groups = st.accounts.filter((a) => accounts.has(a.id) && a.in_protocol === "imap").map((a) => [a,
+      st.mailboxes.filter((x) => x.account_id === a.id && !x.local)
+        .sort((x, y) => (ROLE_ORDER[x.role] ?? 6) - (ROLE_ORDER[y.role] ?? 6) || x.name.localeCompare(y.name))]).filter(([, b]) => b.length);
+    if (!groups.length) return null;
+    const sel = h("select", { class: "small-select", "aria-label": "Move selected messages to folder" },
+      h("option", { value: "" }, "Move to…"),
+      groups.map(([a, boxes]) => h("optgroup", { label: a.name },
+        boxes.map((x) => h("option", { value: x.id }, x.role === "inbox" ? "Inbox" : x.name)))));
+    sel.addEventListener("change", async () => {
+      const target = st.mailboxes.find((x) => x.id === sel.value);
+      if (!target) return;
+      sel.disabled = true;
+      try {
+        await bulk("move", { mailbox_id: target.id }, `moved to “${target.role === "inbox" ? "Inbox" : target.name}”`);
+      } catch (err) {
+        toast(err.message, "bad");
+        sel.disabled = false;
+        sel.value = "";
+      }
+    });
+    return sel;
+  }
+
+  function bulkDelete() {
+    const n = selectedCount();
+    const what = `${n.toLocaleString()} ${n === 1 ? "message" : "messages"}`;
+    openDialog(`Delete ${what}?`, (close) => {
+      const run = async (e, from) => {
+        e.target.disabled = true;
+        try {
+          await bulk("delete", { from }, from === "server" ? "deleted here and queued for deletion on the server" : "deleted from MailDaemon");
+          close();
+        } catch (err) { e.target.disabled = false; toast(err.message, "bad"); }
+      };
+      return h("div", null,
+        h("div", { class: "choice" },
+          h("div", null, h("button", { type: "button", onclick: (e) => run(e, "maildaemon") }, "Delete from MailDaemon only"),
+            h("p", { class: "muted small" }, "The messages stay on the mail server and will not be downloaded again.")),
+          h("div", null, h("button", { type: "button", class: "danger solid", onclick: (e) => run(e, "server") }, "Delete from MailDaemon and the server"),
+            h("p", { class: "muted small" }, "Permanently deletes them on their mail servers. This cannot be undone. Messages that exist only in MailDaemon are skipped and reported."))),
+        h("div", { class: "form-actions" }, h("button", { type: "button", onclick: close }, "Cancel")));
+    });
   }
 
   // ---- reader ----

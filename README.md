@@ -140,6 +140,29 @@ available everywhere.
 - **New organizations:** creating an organization can add you as its first
   administrator instead of creating a separate account.
 
+## Sorting, filtering and bulk actions
+
+Above the message list:
+- **Show:** all messages, unread, read, or only those with attachments.
+- **Sort:** newest or oldest first, by sender, by subject, or by size. The
+  sort order and *Show* choice are remembered in the browser.
+- **Filters:** narrow by sender and by a date range (*Since*, *Until*).
+  The list shows how many messages match.
+- **Selecting:** tick messages to select them; Shift-click selects a range,
+  and the box at the top selects every loaded message. Then *Select all N*
+  selects every message that matches the folder, search and filters, loaded
+  or not. Escape clears the selection.
+- **Actions:** for the selection, *Mark read*, *Mark unread*, *Move to…* (a
+  folder of the same account) and *Delete*, from MailDaemon only or from the
+  server too. Changes reach the servers through the usual change queue.
+  Messages that cannot be changed, such as a move into another account's
+  folder, are skipped, and the result says how many and why.
+
+The API is `GET /mail/messages` with `sort`, `order`, `unread`,
+`attachments`, `from`, `since`, `until`, `limit` and `after` (a cursor). The
+bulk endpoint is `POST /mail/messages/bulk` with up to 5,000 `ids` or a
+`filter`.
+
 ## Reading HTML and Markdown mail
 
 The reader shows each message in the best form it has, with a switch to the

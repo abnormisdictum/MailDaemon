@@ -168,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/mail/send", s.authed(anyUser, s.slow(4*time.Minute, s.sendMessage)))
 	mux.HandleFunc("DELETE /api/v1/mail/messages/{id}", s.authed(anyUser, s.deleteMessage))
 	mux.HandleFunc("POST /api/v1/mail/messages/{id}/move", s.authed(anyUser, s.moveMessage))
+	mux.HandleFunc("POST /api/v1/mail/messages/bulk", s.authed(anyUser, s.slow(5*time.Minute, s.bulkMessages)))
 	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/changes", s.authed(anyUser, s.accountChanges))
 	mux.HandleFunc("GET /api/v1/mail/providers", s.authed(anyUser, s.providers))
 	mux.HandleFunc("POST /api/v1/mail/oauth/microsoft/start", s.authed(anyUser, s.startMicrosoft))

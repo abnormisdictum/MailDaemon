@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -432,33 +434,94 @@ func (s *Server) listMailboxes(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// listOptions reads the list filters and sort order from a query string:
+// mailbox, q, from, unread (1 or 0), attachments (1), since and until
+// (YYYY-MM-DD, until inclusive), sort (date, from, subject, size) and
+// order (asc or desc).
+func listOptions(q url.Values) (store.ListOptions, error) {
+	o := store.ListOptions{MailboxID: q.Get("mailbox"), Query: strings.TrimSpace(q.Get("q")),
+		From: strings.TrimSpace(q.Get("from")), Attachments: q.Get("attachments") == "1",
+		Sort: q.Get("sort"), Asc: q.Get("order") == "asc"}
+	if len(o.Query) > 200 || len(o.From) > 200 {
+		return o, badRequest("q", "The search text is too long.")
+	}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 200 {
+			return o, badRequest("limit", "The page size must be 1 to 200.")
+		}
+		o.Limit = n
+	}
+	switch q.Get("unread") {
+	case "1":
+		t := true
+		o.Unread = &t
+	case "0":
+		f := false
+		o.Unread = &f
+	}
+	switch o.Sort {
+	case "", "date", "from", "subject", "size":
+	default:
+		return o, badRequest("sort", "Sort by date, from, subject or size.")
+	}
+	for _, f := range []struct {
+		name string
+		dst  **time.Time
+		add  int
+	}{{"since", &o.Since, 0}, {"until", &o.Until, 1}} {
+		if v := q.Get(f.name); v != "" {
+			t, err := time.ParseInLocation("2006-01-02", v, time.Local)
+			if err != nil {
+				return o, badRequest(f.name, "Enter a date like 2026-12-31.")
+			}
+			t = t.AddDate(0, 0, f.add)
+			*f.dst = &t
+		}
+	}
+	return o, nil
+}
+
 func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
 	q := r.URL.Query()
-	var before *time.Time
-	var beforeID string
-	if c := q.Get("before"); c != "" {
-		ts, id, ok := strings.Cut(c, "_")
-		t, err := time.Parse(time.RFC3339Nano, ts)
-		if !ok || err != nil {
-			return badRequest("before", "Invalid cursor.")
+	o, err := listOptions(q)
+	if err != nil {
+		return err
+	}
+	if c := q.Get("after"); c != "" {
+		b, err := base64.RawURLEncoding.DecodeString(c)
+		if err != nil {
+			return badRequest("after", "Invalid cursor.")
 		}
-		before, beforeID = &t, id
+		o.After = string(b)
 	}
-	limit := 50
 	var list []store.MessageSummary
-	if err := s.withMail(r, func(tx *store.Tx) (err error) {
-		list, err = tx.ListMessages(p.User.ID, q.Get("mailbox"), strings.TrimSpace(q.Get("q")), before, beforeID, limit)
+	var next string
+	total := -1
+	err = s.withMail(r, func(tx *store.Tx) (err error) {
+		if list, next, err = tx.ListMessages(p.User.ID, o); err != nil {
+			return err
+		}
+		if o.After == "" { // the first page also reports how many match
+			total, err = tx.CountMessages(p.User.ID, o)
+		}
 		return err
-	}); err != nil {
+	})
+	if errors.Is(err, store.ErrBadCursor) || isBadUUID(err) || err != nil && strings.Contains(err.Error(), "invalid input syntax") {
+		return badRequest("after", "Invalid cursor.")
+	}
+	if err != nil {
 		return err
 	}
-	next := ""
-	if len(list) == limit {
-		last := list[len(list)-1]
-		next = last.SortDate.Format(time.RFC3339Nano) + "_" + last.ID
+	out := map[string]any{"messages": list, "next": ""}
+	if next != "" {
+		out["next"] = base64.RawURLEncoding.EncodeToString([]byte(next))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": list, "next": next})
+	if total >= 0 {
+		out["total"] = total
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -466,31 +529,35 @@ type updateMessageRequest struct {
 	Seen bool `json:"seen"`
 }
 
+// setSeen marks a message read or unread, and on its IMAP server.
+func (s *Server) setSeen(tx *store.Tx, p *principal, id string, seen bool) (queued bool, err error) {
+	ref, err := tx.MessageRef(id)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.SetSeen(ref.ID, seen); err != nil {
+		return false, err
+	}
+	if ref.Local || ref.Protocol != "imap" {
+		return false, nil // POP3 and MailDaemon-only folders have no read state on a server
+	}
+	kind := "unseen"
+	if seen {
+		kind = "seen"
+	}
+	return true, tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+		Kind: kind, MessageID: ref.ID, Mailbox: ref.RemoteName})
+}
+
 func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) error {
 	var req updateMessageRequest
 	if err := decode(w, r, &req); err != nil {
 		return err
 	}
-	p := current(r)
 	queued := false
-	if err := s.withMail(r, func(tx *store.Tx) error {
-		ref, err := tx.MessageRef(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		if err := tx.SetSeen(ref.ID, req.Seen); err != nil {
-			return err
-		}
-		if ref.Local || ref.Protocol != "imap" {
-			return nil // POP3 and MailDaemon-only folders have no read state on a server
-		}
-		kind := "unseen"
-		if req.Seen {
-			kind = "seen"
-		}
-		queued = true
-		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
-			Kind: kind, MessageID: ref.ID, Mailbox: ref.RemoteName})
+	if err := s.withMail(r, func(tx *store.Tx) (err error) {
+		queued, err = s.setSeen(tx, current(r), r.PathValue("id"), req.Seen)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -501,36 +568,47 @@ func (s *Server) updateMessage(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// deleteMessage deletes a message from MailDaemon, and from the server when
-// ?from=server. A tombstone keeps a message that stays on the server from
-// being downloaded again.
-func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) error {
-	p := current(r)
-	from := r.URL.Query().Get("from")
+// removeMessage deletes a message from MailDaemon, and from the server when
+// from is "server". A tombstone keeps a message that stays on the server
+// from being downloaded again.
+func (s *Server) removeMessage(tx *store.Tx, p *principal, id, from string) (queued bool, err error) {
+	ref, err := tx.MessageRef(id)
+	if err != nil {
+		return false, err
+	}
+	if from == "server" && ref.Local {
+		return false, badRequest("from", "This message exists only in MailDaemon.")
+	}
+	if err := tx.DeleteMessage(ref, p.User.TenantID, p.User.ID); err != nil {
+		return false, err
+	}
+	if from != "server" {
+		return false, nil
+	}
+	return true, tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+		Kind: "delete", Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, POP3UIDL: ref.POP3UIDL})
+}
+
+func checkFrom(from string) error {
 	if from != "maildaemon" && from != "server" {
 		return badRequest("from", "Choose where to delete the message: from=maildaemon or from=server.")
 	}
-	err := s.withMail(r, func(tx *store.Tx) error {
-		ref, err := tx.MessageRef(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		if from == "server" && ref.Local {
-			return badRequest("from", "This message exists only in MailDaemon.")
-		}
-		if err := tx.DeleteMessage(ref, p.User.TenantID, p.User.ID); err != nil {
-			return err
-		}
-		if from != "server" {
-			return nil
-		}
-		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
-			Kind: "delete", Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, POP3UIDL: ref.POP3UIDL})
-	})
-	if err != nil {
+	return nil
+}
+
+func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request) error {
+	from := r.URL.Query().Get("from")
+	if err := checkFrom(from); err != nil {
 		return err
 	}
-	if from == "server" {
+	queued := false
+	if err := s.withMail(r, func(tx *store.Tx) (err error) {
+		queued, err = s.removeMessage(tx, current(r), r.PathValue("id"), from)
+		return err
+	}); err != nil {
+		return err
+	}
+	if queued {
 		s.sync.Kick()
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -541,46 +619,146 @@ type moveRequest struct {
 	MailboxID string `json:"mailbox_id"`
 }
 
-// moveMessage moves a message to another folder of the same IMAP account,
+// relocate moves a message to another folder of the same IMAP account,
 // locally at once and on the server through the change queue.
+func (s *Server) relocate(tx *store.Tx, p *principal, id, mailboxID string) error {
+	ref, err := tx.MessageRef(id)
+	if err != nil {
+		return err
+	}
+	target, err := tx.MailboxByID(mailboxID)
+	if err != nil {
+		return badRequest("mailbox_id", "Choose a folder to move the message to.")
+	}
+	switch {
+	case ref.Protocol != "imap":
+		return badRequest("mailbox_id", "POP3 accounts have no folders on the server.")
+	case target.AccountID != ref.AccountID:
+		return badRequest("mailbox_id", "Messages can only be moved within the same account.")
+	case ref.Local || target.Local:
+		return badRequest("mailbox_id", "Messages in folders that exist only in MailDaemon cannot be moved.")
+	case target.ID == ref.MailboxID:
+		return badRequest("mailbox_id", "The message is already in that folder.")
+	case ref.RemoteUID == nil:
+		return conflict("mailbox_id", "The message's position on the server is not known yet. Try again after the next sync.")
+	}
+	if err := tx.MoveMessage(ref.ID, target.ID); err != nil {
+		return err
+	}
+	return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
+		Kind: "move", MessageID: ref.ID, Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, Target: target.RemoteName})
+}
+
 func (s *Server) moveMessage(w http.ResponseWriter, r *http.Request) error {
-	p := current(r)
 	var req moveRequest
 	if err := decode(w, r, &req); err != nil {
 		return err
 	}
-	err := s.withMail(r, func(tx *store.Tx) error {
-		ref, err := tx.MessageRef(r.PathValue("id"))
-		if err != nil {
-			return err
-		}
-		target, err := tx.MailboxByID(req.MailboxID)
-		if err != nil {
-			return badRequest("mailbox_id", "Choose a folder to move the message to.")
-		}
-		switch {
-		case ref.Protocol != "imap":
-			return badRequest("mailbox_id", "POP3 accounts have no folders on the server.")
-		case target.AccountID != ref.AccountID:
-			return badRequest("mailbox_id", "Messages can only be moved within the same account.")
-		case ref.Local || target.Local:
-			return badRequest("mailbox_id", "Messages in folders that exist only in MailDaemon cannot be moved.")
-		case target.ID == ref.MailboxID:
-			return badRequest("mailbox_id", "The message is already in that folder.")
-		case ref.RemoteUID == nil:
-			return conflict("mailbox_id", "The message's position on the server is not known yet. Try again after the next sync.")
-		}
-		if err := tx.MoveMessage(ref.ID, target.ID); err != nil {
-			return err
-		}
-		return tx.QueueOp(store.MailOp{TenantID: p.User.TenantID, UserID: p.User.ID, AccountID: ref.AccountID,
-			Kind: "move", MessageID: ref.ID, Mailbox: ref.RemoteName, RemoteUID: ref.RemoteUID, Target: target.RemoteName})
-	})
-	if err != nil {
+	if err := s.withMail(r, func(tx *store.Tx) error {
+		return s.relocate(tx, current(r), r.PathValue("id"), req.MailboxID)
+	}); err != nil {
 		return err
 	}
 	s.sync.Kick()
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// bulkRequest applies one action to many messages: the listed ids, or every
+// message a filter matches (the same query parameters as the list, as an
+// object of strings).
+type bulkRequest struct {
+	IDs       []string          `json:"ids"`
+	Filter    map[string]string `json:"filter"`
+	Action    string            `json:"action"`     // seen, unseen, move, delete
+	MailboxID string            `json:"mailbox_id"` // for move
+	From      string            `json:"from"`       // for delete: maildaemon or server
+}
+
+const bulkMax = 5000
+
+type bulkFailure struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
+// bulkMessages applies an action to many messages. Each message is its own
+// transaction, so one that cannot be changed (say, a move to another
+// account's folder) does not stop the others; failures are reported.
+func (s *Server) bulkMessages(w http.ResponseWriter, r *http.Request) error {
+	p := current(r)
+	var req bulkRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	switch req.Action {
+	case "seen", "unseen":
+	case "move":
+		if req.MailboxID == "" {
+			return badRequest("mailbox_id", "Choose a folder to move the messages to.")
+		}
+	case "delete":
+		if err := checkFrom(req.From); err != nil {
+			return err
+		}
+	default:
+		return badRequest("action", "Choose an action: seen, unseen, move or delete.")
+	}
+	ids := req.IDs
+	if req.Filter != nil {
+		q := url.Values{}
+		for k, v := range req.Filter {
+			q.Set(k, v)
+		}
+		o, err := listOptions(q)
+		if err != nil {
+			return err
+		}
+		if err := s.withMail(r, func(tx *store.Tx) (err error) {
+			ids, err = tx.MessageIDs(p.User.ID, o, bulkMax+1)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	if len(ids) == 0 {
+		return badRequest("ids", "Select at least one message.")
+	}
+	if len(ids) > bulkMax {
+		return badRequest("ids", fmt.Sprintf("At most %d messages can be changed at once. Narrow the filter.", bulkMax))
+	}
+	done, queued := 0, false
+	failed := []bulkFailure{}
+	for _, id := range ids {
+		var q bool
+		err := s.withMail(r, func(tx *store.Tx) (err error) {
+			switch req.Action {
+			case "seen", "unseen":
+				q, err = s.setSeen(tx, p, id, req.Action == "seen")
+			case "move":
+				q, err = true, s.relocate(tx, p, id, req.MailboxID)
+			case "delete":
+				q, err = s.removeMessage(tx, p, id, req.From)
+			}
+			return err
+		})
+		var pr *problem
+		switch {
+		case err == nil:
+			done++
+			queued = queued || q
+		case errors.As(err, &pr):
+			failed = append(failed, bulkFailure{id, pr.Detail})
+		case errors.Is(err, store.ErrNotFound) || isBadUUID(err):
+			failed = append(failed, bulkFailure{id, "The message no longer exists."})
+		default:
+			return err
+		}
+	}
+	if queued {
+		s.sync.Kick()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"done": done, "failed": failed})
 	return nil
 }
 

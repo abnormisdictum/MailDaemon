@@ -234,7 +234,7 @@ form { margin: 0; }
 .field-check div { display: flex; flex-direction: column; gap: 0.15rem; }
 
 input[type="text"], input[type="email"], input[type="password"], input[type="number"],
-input[type="url"], input[type="search"], select {
+input[type="url"], input[type="search"], input[type="date"], select {
   width: 100%;
   font: inherit;
   color: var(--text);
@@ -463,24 +463,39 @@ main.wide { max-width: none; padding: 0; }
 .warn-text { color: var(--warning); }
 .bad-text { color: var(--danger); }
 
-.list-tools { padding: 0.75rem; border-bottom: 1px solid var(--border); }
+.list-tools { padding: 0.75rem; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 0.5rem; }
+.list-bar { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; min-height: 32px; }
+.list-bar .select-all { margin: 0 0.25rem 0 0.1rem; }
+.list-bar button.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.list-count { margin-left: auto; white-space: nowrap; }
+.sel-count { font-weight: 600; font-size: 0.9rem; margin-right: 0.25rem; }
+.link-btn { background: none; border-color: transparent; color: var(--accent); }
+.list-filters { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; }
+.list-filters[hidden] { display: none; }
+.inline-field { display: flex; flex-direction: column; gap: 0.15rem; font-size: 0.8rem; color: var(--muted); }
+.inline-field input { min-height: 30px; padding: 0.2rem 0.5rem; font-size: 0.85rem; width: 9.5rem; }
 .rows { flex: 1; overflow-y: auto; }
 .more { padding: 0.75rem; }
 .more:empty { display: none; }
 .empty-list { padding: 1.5rem 1rem; }
 
-.row {
+.row { display: flex; align-items: stretch; border-bottom: 1px solid var(--border); }
+.row-check { flex: none; display: flex; align-items: flex-start; padding: 0.8rem 0 0 0.85rem; cursor: pointer; }
+.row-open {
   display: block;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   text-align: left;
   border: 0;
-  border-bottom: 1px solid var(--border);
   border-radius: 0;
   background: transparent;
-  padding: 0.65rem 1rem;
+  padding: 0.65rem 1rem 0.65rem 0.6rem;
   font-weight: 400;
   white-space: normal;
+  color: inherit;
 }
+.row-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.row.checked { background: var(--accent-soft); }
 
 .row:hover { background: var(--surface-2); }
 .row.active { background: var(--accent-soft); }

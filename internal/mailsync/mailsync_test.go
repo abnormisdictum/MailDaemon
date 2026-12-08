@@ -326,7 +326,7 @@ func TestSyncStoresEverything(t *testing.T) {
 	// Mail is private: another user of the same organization, even its
 	// administrator, sees none of it.
 	err = st.Tx(ctx, store.UserScope(acct.TenantID, otherUser), func(tx *store.Tx) error {
-		list, err := tx.ListMessages(acct.UserID, "", "", nil, "", 50)
+		list, _, err := tx.ListMessages(acct.UserID, store.ListOptions{})
 		if err != nil {
 			return err
 		}

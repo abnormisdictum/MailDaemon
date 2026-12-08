@@ -147,7 +147,7 @@ func TestAI(t *testing.T) {
 	// Another user's message cannot be summarized.
 	var otherID string
 	st.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) error {
-		list, err := tx.ListMessages(other.ID, "", "", nil, "", 1)
+		list, _, err := tx.ListMessages(other.ID, store.ListOptions{Limit: 1})
 		if err == nil && len(list) > 0 {
 			otherID = list[0].ID
 		}

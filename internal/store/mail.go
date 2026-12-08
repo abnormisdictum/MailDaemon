@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -460,34 +462,142 @@ type MessageSummary struct {
 
 const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_address, sort_date, snippet, has_attachments, seen, size`
 
-// ListMessages lists a user's messages, newest first. mailboxID "" lists all
-// mailboxes; q filters by subject, sender or text; the cursor continues
-// after (beforeDate, beforeID).
-func (t *Tx) ListMessages(userID, mailboxID, q string, beforeDate *time.Time, beforeID string, limit int) ([]MessageSummary, error) {
-	like := ""
-	if q != "" {
-		like = "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+// ListOptions selects, filters and sorts messages.
+type ListOptions struct {
+	MailboxID   string // "" for every mailbox
+	Query       string // in subject, sender or text
+	From        string // in the sender's name or address
+	Unread      *bool  // only unread (true) or only read (false) messages
+	Attachments bool   // only messages with attachments
+	Since       *time.Time
+	Until       *time.Time // exclusive
+	Sort        string     // "date" (default), "from", "subject" or "size"
+	Asc         bool
+	After       string // cursor from the previous page: "<sort key>\x00<id>"
+	Limit       int
+}
+
+// sortKeys are the sort expressions; their text form is the cursor.
+var sortKeys = map[string]struct{ expr, typ string }{
+	"date":    {"sort_date", "timestamptz"},
+	"from":    {"lower(coalesce(nullif(from_name, ''), from_address))", "text"},
+	"subject": {"lower(subject)", "text"},
+	"size":    {"size", "bigint"},
+}
+
+func likePattern(s string) string {
+	return "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s) + "%"
+}
+
+// where builds the filter of o for messages of userID.
+func (o ListOptions) where(userID string) (string, []any) {
+	args := []any{userID}
+	arg := func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }
+	conds := []string{"user_id = $1"}
+	if o.MailboxID != "" {
+		conds = append(conds, "mailbox_id = "+arg(o.MailboxID)+"::uuid")
 	}
-	rows, err := t.query(`SELECT `+summaryCols+` FROM messages
-		WHERE user_id = $1 AND ($2 = '' OR mailbox_id = nullif($2, '')::uuid)
-		AND ($3 = '' OR subject ILIKE $3 OR from_name ILIKE $3 OR from_address ILIKE $3 OR text_body ILIKE $3)
-		AND ($4::timestamptz IS NULL OR (sort_date, id) < ($4, nullif($5, '')::uuid))
-		ORDER BY sort_date DESC, id DESC LIMIT $6`, userID, mailboxID, like, beforeDate, beforeID, limit)
+	if o.Query != "" {
+		a := arg(likePattern(o.Query))
+		conds = append(conds, "(subject ILIKE "+a+" OR from_name ILIKE "+a+" OR from_address ILIKE "+a+" OR text_body ILIKE "+a+")")
+	}
+	if o.From != "" {
+		a := arg(likePattern(o.From))
+		conds = append(conds, "(from_name ILIKE "+a+" OR from_address ILIKE "+a+")")
+	}
+	if o.Unread != nil {
+		conds = append(conds, "seen = "+arg(!*o.Unread))
+	}
+	if o.Attachments {
+		conds = append(conds, "has_attachments")
+	}
+	if o.Since != nil {
+		conds = append(conds, "sort_date >= "+arg(*o.Since))
+	}
+	if o.Until != nil {
+		conds = append(conds, "sort_date < "+arg(*o.Until))
+	}
+	return strings.Join(conds, " AND "), args
+}
+
+// ListMessages lists a user's messages. The second result is the cursor for
+// the next page ("" at the end).
+func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, string, error) {
+	key, ok := sortKeys[o.Sort]
+	if !ok {
+		key = sortKeys["date"]
+	}
+	dir, cmp := "DESC", "<"
+	if o.Asc {
+		dir, cmp = "ASC", ">"
+	}
+	if o.Limit <= 0 || o.Limit > 200 {
+		o.Limit = 50
+	}
+	where, args := o.where(userID)
+	if o.After != "" {
+		v, id, ok := strings.Cut(o.After, "\x00")
+		if !ok {
+			return nil, "", ErrBadCursor
+		}
+		args = append(args, v, id)
+		n := len(args)
+		where += fmt.Sprintf(" AND (%s, id) %s ($%d::%s, $%d::uuid)", key.expr, cmp, n-1, key.typ, n)
+	}
+	args = append(args, o.Limit)
+	rows, err := t.query(`SELECT `+summaryCols+`, (`+key.expr+`)::text AS sort_key FROM messages WHERE `+where+
+		` ORDER BY `+key.expr+` `+dir+`, id `+dir+` LIMIT $`+strconv.Itoa(len(args)), args...)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	list := []MessageSummary{}
+	var last string
+	for rows.Next() {
+		var m MessageSummary
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.MailboxID, &m.Subject, &m.FromName, &m.FromAddress,
+			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &last); err != nil {
+			return nil, "", err
+		}
+		list = append(list, m)
+	}
+	next := ""
+	if len(list) == o.Limit {
+		next = last + "\x00" + list[len(list)-1].ID
+	}
+	return list, next, rows.Err()
+}
+
+// CountMessages counts the messages a filter matches.
+func (t *Tx) CountMessages(userID string, o ListOptions) (int, error) {
+	where, args := o.where(userID)
+	var n int
+	err := t.queryRow(`SELECT count(*) FROM messages WHERE `+where, args...).Scan(&n)
+	return n, err
+}
+
+// MessageIDs lists the ids a filter matches, in list order, at most limit.
+func (t *Tx) MessageIDs(userID string, o ListOptions, limit int) ([]string, error) {
+	where, args := o.where(userID)
+	args = append(args, limit)
+	rows, err := t.query(`SELECT id FROM messages WHERE `+where+` ORDER BY sort_date DESC, id DESC LIMIT $`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	list := []MessageSummary{}
+	var ids []string
 	for rows.Next() {
-		var m MessageSummary
-		if err := rows.Scan(&m.ID, &m.AccountID, &m.MailboxID, &m.Subject, &m.FromName, &m.FromAddress,
-			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		list = append(list, m)
+		ids = append(ids, id)
 	}
-	return list, rows.Err()
+	return ids, rows.Err()
 }
+
+// ErrBadCursor means a page cursor could not be read.
+var ErrBadCursor = errors.New("invalid cursor")
 
 // MessageDetail is everything about a message except raw bytes and part content.
 type MessageDetail struct {
