@@ -195,8 +195,12 @@ func TestSemanticSearch(t *testing.T) {
 		}
 	}
 	stats := func(model string, dims int) (int, int) {
-		var done, total int
-		st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) { done, total, err = tx.EmbeddingStats(model, dims); return err })
+		var done, failed, total int
+		st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+			done, failed, total, err = tx.EmbeddingStats(model, dims, 1000)
+			return err
+		})
+		_ = failed
 		return done, total
 	}
 
@@ -251,5 +255,98 @@ func TestSemanticSearch(t *testing.T) {
 	index()
 	if done, total := stats("minilm", 128); done != 0 || total != 0 {
 		t.Fatalf("embeddings left after AI was turned off: %d", done)
+	}
+}
+
+// A server that rejects long inputs, like llama.cpp with a small batch size,
+// must not stop indexing: long texts are shortened, and a message that can
+// never be embedded is skipped and reported.
+func TestTooLongInputs(t *testing.T) {
+	st := vectorStore(t)
+	ctx := context.Background()
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input      []string `json:"input"`
+			Dimensions int      `json:"dimensions"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		var data []map[string]any
+		for i, in := range req.Input {
+			if len([]rune(in)) > 300 || strings.Contains(in, "POISON") {
+				w.WriteHeader(500)
+				w.Write([]byte(`{"error":{"code":500,"message":"input (1338 tokens) is too large to process. increase the physical batch size (current batch size: 1024)"}}`))
+				return
+			}
+			data = append(data, map[string]any{"index": i, "embedding": bagOfWords(in, req.Dimensions)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer llm.Close()
+
+	sealer, _ := seal.New(make([]byte, 32))
+	set := &settings.Service{Sealer: sealer}
+	e := New(slog.New(slog.NewTextHandler(io.Discard, nil)), st, set, true)
+	err := st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+		if _, err := set.Apply(tx, settings.Platform, "", map[string]json.RawMessage{
+			"ai.localai_url": json.RawMessage(`"` + llm.URL + `"`), "ai.embedding_model": json.RawMessage(`"minilm"`)}, ""); err != nil {
+			return err
+		}
+		tn, err := tx.CreateTenant("Long")
+		if err != nil {
+			return err
+		}
+		if _, err := set.Apply(tx, settings.Tenant, tn.ID, map[string]json.RawMessage{"ai.enabled": json.RawMessage(`true`)}, ""); err != nil {
+			return err
+		}
+		u := store.User{TenantID: tn.ID, Email: "l@t.test", Name: "L", Role: store.RoleUser, PasswordHash: "x"}
+		if err := tx.CreateUser(&u); err != nil {
+			return err
+		}
+		acct := store.MailAccount{ID: store.NewID(), TenantID: tn.ID, UserID: u.ID, Name: "M", Email: u.Email,
+			InProtocol: "imap", InHost: "h", InPort: 993, InSecurity: "tls", InUsername: "u", InPassword: "x",
+			SMTPHost: "h", SMTPPort: 465, SMTPSecurity: "tls", SyncIntervalMinutes: 5}
+		if err := tx.CreateMailAccount(&acct); err != nil {
+			return err
+		}
+		mb := store.Mailbox{AccountID: acct.ID, RemoteName: "INBOX", Name: "INBOX", Attributes: []string{}}
+		if err := tx.UpsertMailbox(tn.ID, u.ID, &mb); err != nil {
+			return err
+		}
+		for _, raw := range []string{
+			"Subject: Short\r\n\r\nA short message.\r\n",
+			"Subject: Long newsletter\r\n\r\n" + strings.Repeat("Lång text med många ord och länkar https://example.com/a/b/c ", 60) + "\r\n",
+			"Subject: POISON\r\n\r\nThis one is always rejected.\r\n",
+		} {
+			if _, err := tx.StoreMessage(store.NewMessage{TenantID: tn.ID, UserID: u.ID, AccountID: acct.ID, MailboxID: mb.ID},
+				mailparse.Parse([]byte(raw))); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 10 && e.round(ctx) == 0; i++ {
+	}
+	if msg := e.LastError(); msg != "" {
+		t.Fatalf("indexing stopped: %s", msg)
+	}
+	var done, failed, total int
+	var lastFailure string
+	st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		if done, failed, total, err = tx.EmbeddingStats("minilm", 384, 1000); err != nil {
+			return err
+		}
+		lastFailure, err = tx.RecentEmbeddingFailure("minilm", 384, 1000)
+		return err
+	})
+	if done != 2 || failed != 1 || total != 3 || !strings.Contains(lastFailure, "too large") {
+		t.Fatalf("done %d, failed %d, total %d, last failure %q", done, failed, total, lastFailure)
+	}
+	// The failed message is not retried on every round.
+	if wait := e.round(ctx); wait == 0 {
+		t.Fatal("a skipped message must not be retried immediately")
 	}
 }

@@ -44,11 +44,30 @@ func (s *Store) EnsureVectorSchema(ctx context.Context) (bool, error) {
 		  created_at timestamptz NOT NULL DEFAULT now()
 		);
 		CREATE INDEX IF NOT EXISTS message_embeddings_user_idx ON message_embeddings (user_id, model, dims);
+		ALTER TABLE message_embeddings ADD COLUMN IF NOT EXISTS max_chars int NOT NULL DEFAULT 0;
+		-- Messages the embedding model rejected even with shortened text. They
+		-- are skipped until the model, dimensions or text length change.
+		CREATE TABLE IF NOT EXISTS message_embedding_failures (
+		  message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+		  tenant_id  uuid NOT NULL,
+		  user_id    uuid NOT NULL,
+		  model      text NOT NULL,
+		  dims       int NOT NULL,
+		  max_chars  int NOT NULL,
+		  error      text NOT NULL,
+		  failed_at  timestamptz NOT NULL DEFAULT now()
+		);
+		ALTER TABLE message_embedding_failures ENABLE ROW LEVEL SECURITY;
+		ALTER TABLE message_embedding_failures FORCE ROW LEVEL SECURITY;
 		ALTER TABLE message_embeddings ENABLE ROW LEVEL SECURITY;
 		ALTER TABLE message_embeddings FORCE ROW LEVEL SECURITY;
 		DO $$ BEGIN
 		  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'message_embeddings' AND policyname = 'owner') THEN
 		    CREATE POLICY owner ON message_embeddings
+		      USING (app_owner_allows(tenant_id, user_id)) WITH CHECK (app_owner_allows(tenant_id, user_id));
+		  END IF;
+		  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'message_embedding_failures' AND policyname = 'owner') THEN
+		    CREATE POLICY owner ON message_embedding_failures
 		      USING (app_owner_allows(tenant_id, user_id)) WITH CHECK (app_owner_allows(tenant_id, user_id));
 		  END IF;
 		END $$;`)
@@ -72,16 +91,19 @@ type EmbedJob struct {
 	Text                        string
 }
 
-// MessagesToEmbed returns messages, newest first, that have no embedding for
-// the current model and dimensions. Only organizations that allow AI are
-// included, so no one else's mail is sent to the AI server.
+// MessagesToEmbed returns messages, newest first, without an embedding for
+// the current model, dimensions and text length, skipping those recorded as
+// failed for the same. Only organizations that allow AI are included, so no
+// one else's mail is sent to the AI server. Text is cut to maxText characters.
 func (t *Tx) MessagesToEmbed(model string, dims, limit, maxText int) ([]EmbedJob, error) {
 	rows, err := t.query(`SELECT m.id, m.tenant_id, m.user_id,
-		'Subject: ' || m.subject || E'\nFrom: ' || trim(m.from_name || ' <' || m.from_address || '>') || E'\n\n' || left(m.text_body, $4)
+		left('Subject: ' || m.subject || E'\nFrom: ' || trim(m.from_name || ' <' || m.from_address || '>') || E'\n\n' || left(m.text_body, $4), $4)
 		FROM messages m
 		JOIN settings s ON s.tenant_id = m.tenant_id AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb
 		LEFT JOIN message_embeddings e ON e.message_id = m.id
-		WHERE e.message_id IS NULL OR e.model <> $1 OR e.dims <> $2
+		WHERE (e.message_id IS NULL OR e.model <> $1 OR e.dims <> $2 OR e.max_chars <> $4)
+		AND NOT EXISTS (SELECT 1 FROM message_embedding_failures f WHERE f.message_id = m.id
+			AND f.model = $1 AND f.dims = $2 AND f.max_chars = $4)
 		ORDER BY m.sort_date DESC LIMIT $3`, model, dims, limit, maxText)
 	if err != nil {
 		return nil, err
@@ -113,33 +135,62 @@ func vectorLiteral(v []float32) string {
 	return sb.String()
 }
 
-// SaveEmbedding stores or replaces a message's embedding.
-func (t *Tx) SaveEmbedding(j EmbedJob, model string, v []float32) error {
-	_, err := t.exec(`INSERT INTO message_embeddings (message_id, tenant_id, user_id, model, dims, embedding)
-		VALUES ($1, $2, $3, $4, $5, $6::vector)
+// SaveEmbedding stores or replaces a message's embedding. maxChars is the
+// text-length setting it was made with.
+func (t *Tx) SaveEmbedding(j EmbedJob, model string, maxChars int, v []float32) error {
+	if _, err := t.exec(`DELETE FROM message_embedding_failures WHERE message_id = $1`, j.MessageID); err != nil {
+		return err
+	}
+	_, err := t.exec(`INSERT INTO message_embeddings (message_id, tenant_id, user_id, model, dims, max_chars, embedding)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
 		ON CONFLICT (message_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
-			embedding = EXCLUDED.embedding, created_at = now()`,
-		j.MessageID, j.TenantID, j.UserID, model, len(v), vectorLiteral(v))
+			max_chars = EXCLUDED.max_chars, embedding = EXCLUDED.embedding, created_at = now()`,
+		j.MessageID, j.TenantID, j.UserID, model, len(v), maxChars, vectorLiteral(v))
+	return err
+}
+
+// SaveEmbeddingFailure records that a message could not be embedded, so it
+// is skipped until the model, dimensions or text length change.
+func (t *Tx) SaveEmbeddingFailure(j EmbedJob, model string, dims, maxChars int, msg string) error {
+	_, err := t.exec(`INSERT INTO message_embedding_failures (message_id, tenant_id, user_id, model, dims, max_chars, error)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (message_id) DO UPDATE SET model = EXCLUDED.model, dims = EXCLUDED.dims,
+			max_chars = EXCLUDED.max_chars, error = EXCLUDED.error, failed_at = now()`,
+		j.MessageID, j.TenantID, j.UserID, model, dims, maxChars, msg)
 	return err
 }
 
 // DeleteDisabledEmbeddings removes the embeddings of organizations that no
 // longer allow AI.
 func (t *Tx) DeleteDisabledEmbeddings() error {
+	if _, err := t.exec(`DELETE FROM message_embedding_failures e WHERE NOT EXISTS (SELECT 1 FROM settings s
+		WHERE s.tenant_id = e.tenant_id AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb)`); err != nil {
+		return err
+	}
 	_, err := t.exec(`DELETE FROM message_embeddings e WHERE NOT EXISTS (SELECT 1 FROM settings s
 		WHERE s.tenant_id = e.tenant_id AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb)`)
 	return err
 }
 
-// EmbeddingStats counts messages of AI-enabled organizations and how many
-// of them have an embedding for the current model and dimensions.
-func (t *Tx) EmbeddingStats(model string, dims int) (done, total int, err error) {
+// EmbeddingStats counts messages of AI-enabled organizations, how many have
+// an embedding for the current settings, and how many could not be embedded.
+func (t *Tx) EmbeddingStats(model string, dims, maxChars int) (done, failed, total int, err error) {
 	err = t.queryRow(`SELECT
 		(SELECT count(*) FROM message_embeddings e JOIN settings s ON s.tenant_id = e.tenant_id
-			AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb WHERE e.model = $1 AND e.dims = $2),
+			AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb WHERE e.model = $1 AND e.dims = $2 AND e.max_chars = $3),
+		(SELECT count(*) FROM message_embedding_failures f JOIN settings s ON s.tenant_id = f.tenant_id
+			AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb WHERE f.model = $1 AND f.dims = $2 AND f.max_chars = $3),
 		(SELECT count(*) FROM messages m JOIN settings s ON s.tenant_id = m.tenant_id
-			AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb)`, model, dims).Scan(&done, &total)
-	return done, total, err
+			AND s.key = 'ai.enabled' AND s.value = 'true'::jsonb)`, model, dims, maxChars).Scan(&done, &failed, &total)
+	return done, failed, total, err
+}
+
+// RecentEmbeddingFailure returns the latest failure message, if any.
+func (t *Tx) RecentEmbeddingFailure(model string, dims, maxChars int) (string, error) {
+	var msg string
+	err := t.queryRow(`SELECT coalesce((SELECT error FROM message_embedding_failures
+		WHERE model = $1 AND dims = $2 AND max_chars = $3 ORDER BY failed_at DESC LIMIT 1), '')`, model, dims, maxChars).Scan(&msg)
+	return msg, err
 }
 
 // SemanticSearch returns a user's messages closest in meaning to v.

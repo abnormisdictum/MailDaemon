@@ -84,6 +84,9 @@ var Registry = []Def{
 	{Key: "ai.embedding_dimensions", Scope: Platform, Group: "AI", Label: "Embedding dimensions",
 		Help: "How many numbers (dimensions) the embedding model produces per text, such as 384, 768 or 1024. It must match the model; Test connection reports the model's actual size. Models that support shortening their output return this many. Changing it re-indexes all mail in the background.",
 		Type: Int, Default: 384, Min: 16, Max: 2000},
+	{Key: "ai.embedding_max_chars", Scope: Platform, Group: "AI", Label: "Text per message for embeddings (characters)",
+		Help: "How much of each message (subject, sender and the start of the text) is sent to the embedding model. Small models such as all-MiniLM-L6-v2 read only about 256 tokens (roughly 1,000 characters of English, less for other languages), so longer text is wasted. If the server rejects a message as too long, MailDaemon retries it with shorter text automatically. Changing this re-indexes all mail.",
+		Type: Int, Default: 1000, Min: 100, Max: 8000},
 
 	{Key: "ai.enabled", Scope: Tenant, Group: "AI", Label: "Allow the AI assistant",
 		Help: "Lets this organization's users ask questions about their mail, summarize messages and draft replies with AI. Their mail text is then sent to the platform's AI server. Off by default.",

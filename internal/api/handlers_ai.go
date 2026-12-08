@@ -183,7 +183,7 @@ func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
 	if cfg, err := s.embed.Config(r.Context()); err == nil && s.embed.Ready(cfg) {
 		if _, _, reason, _ := s.aiAccess(r, ""); reason == "" {
 			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			vecs, err := cfg.Client.Embed(ctx, cfg.Model, cfg.Dims, []string{q})
+			vecs, err := cfg.Client.Embed(ctx, cfg.Model, cfg.Dims, []string{cfg.Truncate(q)})
 			cancel()
 			if err == nil {
 				qvec, embedModel, searchMode = vecs[0], cfg.Model, "semantic"
@@ -351,16 +351,20 @@ func (s *Server) aiIndexStatus(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	out := map[string]any{"vectors_available": s.embed.Available(), "model": cfg.Model, "dims": cfg.Dims,
-		"error": s.embed.LastError()}
+		"max_chars": cfg.MaxChars, "error": s.embed.LastError()}
 	if s.embed.Available() {
-		var done, total int
+		var done, failed, total int
+		var lastFailure string
 		if err := s.store.Tx(r.Context(), store.SystemScope(), func(tx *store.Tx) (err error) {
-			done, total, err = tx.EmbeddingStats(cfg.Model, cfg.Dims)
+			if done, failed, total, err = tx.EmbeddingStats(cfg.Model, cfg.Dims, cfg.MaxChars); err != nil {
+				return err
+			}
+			lastFailure, err = tx.RecentEmbeddingFailure(cfg.Model, cfg.Dims, cfg.MaxChars)
 			return err
 		}); err != nil {
 			return err
 		}
-		out["embedded"], out["total"] = done, total
+		out["embedded"], out["failed"], out["total"], out["last_failure"] = done, failed, total, lastFailure
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

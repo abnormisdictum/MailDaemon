@@ -73,7 +73,7 @@ func (c Client) do(ctx context.Context, method, path string, body, out any) erro
 				msg = msg[:300]
 			}
 		}
-		return fmt.Errorf("the AI server answered HTTP %d: %s", resp.StatusCode, msg)
+		return &ServerError{Status: resp.StatusCode, Message: msg}
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("the AI server sent an unexpected answer: %w", err)
@@ -159,6 +159,18 @@ func (c Client) Embed(ctx context.Context, model string, dims int, inputs []stri
 		out[idx] = d.Embedding
 	}
 	return out, nil
+}
+
+// ServerError is an error answer from the AI server (as opposed to the
+// server being unreachable). For an embedding, it usually concerns that input,
+// for example text longer than the model or server accepts.
+type ServerError struct {
+	Status  int
+	Message string
+}
+
+func (e *ServerError) Error() string {
+	return fmt.Sprintf("the AI server answered HTTP %d: %s", e.Status, e.Message)
 }
 
 // DimensionError means the model's vectors do not have the configured size.

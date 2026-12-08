@@ -649,9 +649,13 @@ function localAITest(form) {
       if (!s.vectors_available) text = "Semantic search is off: the database has no pgvector extension. Run the database with the pgvector/pgvector image.";
       else if (!s.model) text = "Semantic search is off. Enter an embedding model to turn it on; until then Ask AI finds messages by keywords.";
       else if (s.total === 0) text = `Semantic search index (${s.model}, ${s.dims} dimensions): no mail yet in organizations that allow AI.`;
-      else text = `Semantic search index (${s.model}, ${s.dims} dimensions): ${fmt(s.embedded)} of ${fmt(s.total)} messages indexed` +
-        (s.embedded < s.total ? ", continuing in the background." : ".");
-      indexStatus.replaceChildren(text, s.error ? h("span", { class: "bad-text" }, ` Last error: ${s.error}`) : "");
+      else text = `Semantic search index (${s.model}, ${s.dims} dimensions, ${fmt(s.max_chars)} characters per message): ` +
+        `${fmt(s.embedded)} of ${fmt(s.total)} messages indexed` +
+        (s.embedded + s.failed < s.total ? ", continuing in the background." : ".");
+      indexStatus.replaceChildren(text,
+        s.failed ? h("span", { class: "warn-text" }, ` ${fmt(s.failed)} message(s) skipped because the embedding server rejected them even when shortened` +
+          (s.last_failure ? `: ${s.last_failure}` : "") + ". They are retried if you change the embedding settings.") : "",
+        s.error ? h("span", { class: "bad-text" }, ` Last error: ${s.error}`) : "");
     } catch { /* shown next time */ }
     setTimeout(refreshIndex, 10000);
   };

@@ -16,14 +16,23 @@ import (
 
 const (
 	batchSize = 32
-	textChars = 2000 // per message; small embedding models read about 256-512 tokens
+	minChars  = 100 // shortest text tried before a message is skipped
 )
 
 // Config is the embedding setup from the platform settings.
 type Config struct {
-	Client ai.Client
-	Model  string
-	Dims   int
+	Client   ai.Client
+	Model    string
+	Dims     int
+	MaxChars int // text per message sent to the model
+}
+
+// Truncate cuts text to the configured length, on a character boundary.
+func (c Config) Truncate(text string) string {
+	if r := []rune(text); c.MaxChars > 0 && len(r) > c.MaxChars {
+		return string(r[:c.MaxChars])
+	}
+	return text
 }
 
 // Embedder keeps the embeddings index up to date.
@@ -81,7 +90,10 @@ func (e *Embedder) Config(ctx context.Context) (Config, error) {
 		if c.Model, err = e.settings.Str(tx, settings.Platform, "", "ai.embedding_model"); err != nil {
 			return err
 		}
-		c.Dims, err = e.settings.Int(tx, settings.Platform, "", "ai.embedding_dimensions")
+		if c.Dims, err = e.settings.Int(tx, settings.Platform, "", "ai.embedding_dimensions"); err != nil {
+			return err
+		}
+		c.MaxChars, err = e.settings.Int(tx, settings.Platform, "", "ai.embedding_max_chars")
 		return err
 	})
 	return c, err
@@ -89,7 +101,7 @@ func (e *Embedder) Config(ctx context.Context) (Config, error) {
 
 // Ready reports whether semantic search can be used with c.
 func (e *Embedder) Ready(c Config) bool {
-	return e.Available() && c.Client.BaseURL != "" && c.Model != "" && c.Dims > 0
+	return e.Available() && c.Client.BaseURL != "" && c.Model != "" && c.Dims > 0 && c.MaxChars > 0
 }
 
 // Run indexes until ctx ends.
@@ -131,7 +143,7 @@ func (e *Embedder) round(ctx context.Context) time.Duration {
 	}
 	var jobs []store.EmbedJob
 	if err := e.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
-		jobs, err = tx.MessagesToEmbed(c.Model, c.Dims, batchSize, textChars)
+		jobs, err = tx.MessagesToEmbed(c.Model, c.Dims, batchSize, c.MaxChars)
 		return err
 	}); err != nil {
 		e.setErr(err.Error())
@@ -148,27 +160,80 @@ func (e *Embedder) round(ctx context.Context) time.Duration {
 	ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	vecs, err := c.Client.Embed(ectx, c.Model, c.Dims, texts)
-	if err != nil {
-		var dimErr *ai.DimensionError
-		if errors.As(err, &dimErr) {
+	var dimErr *ai.DimensionError
+	var srvErr *ai.ServerError
+	switch {
+	case errors.As(err, &dimErr):
+		e.setErr(err.Error())
+		return 5 * time.Minute
+	case errors.As(err, &srvErr):
+		// The server rejected the batch, usually because one text is too long
+		// for it. Embed one at a time, shortening texts that are rejected, so a
+		// single message can never stop the rest from being indexed.
+		if err := e.embedEach(ectx, c, jobs); err != nil {
 			e.setErr(err.Error())
-			return 5 * time.Minute
+			e.log.Warn("embedding failed", "err", err)
+			return time.Minute
 		}
+	case err != nil:
 		e.setErr(err.Error())
 		e.log.Warn("embedding failed", "err", err)
 		return time.Minute
-	}
-	if err := e.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
-		for i, j := range jobs {
-			if err := tx.SaveEmbedding(j, c.Model, vecs[i]); err != nil {
-				return err
+	default:
+		if err := e.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+			for i, j := range jobs {
+				if err := tx.SaveEmbedding(j, c.Model, c.MaxChars, vecs[i]); err != nil {
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			e.setErr(err.Error())
+			return time.Minute
 		}
-		return nil
-	}); err != nil {
-		e.setErr(err.Error())
-		return time.Minute
 	}
 	e.setErr("")
 	return 0 // more may be waiting
+}
+
+// embedEach embeds jobs one by one. A text the server rejects is retried at
+// half the length down to minChars; if it is still rejected, the message is
+// recorded as failed and skipped. Only an unreachable server stops the round.
+func (e *Embedder) embedEach(ctx context.Context, c Config, jobs []store.EmbedJob) error {
+	for _, j := range jobs {
+		text := []rune(j.Text)
+		var vec []float32
+		var lastErr error
+		for n := len(text); ; n /= 2 {
+			if n < minChars {
+				n = min(minChars, len(text))
+			}
+			vecs, err := c.Client.Embed(ctx, c.Model, c.Dims, []string{string(text[:n])})
+			if err == nil {
+				vec = vecs[0]
+				break
+			}
+			var srvErr *ai.ServerError
+			if !errors.As(err, &srvErr) {
+				return err // unreachable server or wrong dimensions: try again later
+			}
+			lastErr = err
+			if n <= minChars {
+				break
+			}
+		}
+		err := e.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
+			if vec != nil {
+				return tx.SaveEmbedding(j, c.Model, c.MaxChars, vec)
+			}
+			return tx.SaveEmbeddingFailure(j, c.Model, c.Dims, c.MaxChars, lastErr.Error())
+		})
+		if err != nil {
+			return err
+		}
+		if vec == nil {
+			e.log.Warn("message skipped by the semantic index", "message", j.MessageID, "err", lastErr)
+		}
+	}
+	return nil
 }

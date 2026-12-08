@@ -182,9 +182,15 @@ three features:
    *Settings → Allow the AI assistant*.
 
 **Semantic search index:**
-- **What's indexed:** a background job embeds each message (subject, sender
-  and the first 2,000 characters) for organizations that allow AI, newest
-  first. System settings shows its progress.
+- **What's indexed:** a background job embeds each message for
+  organizations that allow AI, newest first. It sends the subject, sender
+  and start of the text, up to *Text per message for embeddings* (1,000
+  characters by default, which suits small models like all-MiniLM-L6-v2).
+  System settings shows its progress.
+- **Rejected inputs:** if the server rejects an input as too long (for
+  example llama.cpp's "input is too large to process"), MailDaemon retries
+  that message at half the length, down to 100 characters. If it still
+  fails, the message is skipped and reported, and the rest keep indexing.
 - **Storage:** embeddings live in `message_embeddings`. The column holds
   vectors of any size, and each dimension count gets its own partial HNSW
   index, up to 2,000 dimensions.
