@@ -341,7 +341,16 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 			if err != nil {
 				return badRequest("oauth_flow_id", err.Error())
 			}
-			token = in.OAuthToken
+			// Which Microsoft account the saved sign-in is for, to tell
+			// apart a sign-in for the wrong account.
+			names, err := s.sync.SignInNames(r.Context(), stored.ID)
+			if err != nil {
+				return badRequest("oauth_flow_id", "The saved Microsoft sign-in no longer works ("+err.Error()+"). Sign in with Microsoft again.")
+			}
+			if in, _, err = s.sync.Endpoints(r.Context(), stored); err != nil { // the refresh made a new token
+				return badRequest("oauth_flow_id", err.Error())
+			}
+			token, msTok = in.OAuthToken, &oauth.Token{Names: names}
 		} else {
 			return badRequest("oauth_flow_id", "Sign in with Microsoft first.")
 		}
@@ -415,6 +424,13 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 		}
 	}()
 	wg.Wait()
+	if msTok != nil && len(msTok.Names) > 0 {
+		who := "The Microsoft sign-in is for " + strings.Join(msTok.Names, " / ") + ". "
+		if !slices.ContainsFunc(msTok.Names, func(n string) bool { return strings.EqualFold(n, a.InUsername) }) {
+			who += "That is not " + a.InUsername + ": sign in with Microsoft again, in a private browser window, and choose " + a.InUsername + ". "
+		}
+		in.Detail = who + in.Detail
+	}
 	res := map[string]any{"incoming": in, "smtp": out}
 	if token != "" && in.OK {
 		res["username"] = a.InUsername // the address that worked, for the form

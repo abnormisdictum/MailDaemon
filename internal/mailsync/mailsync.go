@@ -257,9 +257,9 @@ func (w *Worker) accessToken(ctx context.Context, accountID string) (string, err
 	return tok.AccessToken, w.SaveTokens(ctx, a.ID, tok)
 }
 
-// signInNames refreshes an account's Microsoft token to learn which
+// SignInNames refreshes an account's Microsoft token to learn which
 // addresses its sign-in is for (the ID token comes with every refresh).
-func (w *Worker) signInNames(ctx context.Context, accountID string) ([]string, error) {
+func (w *Worker) SignInNames(ctx context.Context, accountID string) ([]string, error) {
 	mu, _ := w.tokens.LoadOrStore(accountID, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
 	defer mu.(*sync.Mutex).Unlock()
@@ -290,7 +290,7 @@ func (w *Worker) signInNames(ctx context.Context, accountID string) ([]string, e
 // for another of the account's addresses that Outlook accepts, the account
 // switches to it. Otherwise the error says what the refusal means.
 func (w *Worker) microsoftMailbox(ctx context.Context, a store.MailAccount, d mailclient.Dialer, ep mailclient.Endpoint, maxBytes int64, refused error) (*mailclient.IMAP, error) {
-	names, nerr := w.signInNames(ctx, a.ID)
+	names, nerr := w.SignInNames(ctx, a.ID)
 	if nerr != nil {
 		w.log.Warn("cannot learn the Microsoft sign-in's addresses", "account", a.ID, "err", nerr)
 	}
