@@ -562,9 +562,21 @@ pre{white-space:pre-wrap}table{border-collapse:collapse}`
 const fitCSS = `html:root{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:hidden!important;overflow-x:auto!important}
 html:root>body{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;position:static!important}`
 
-// Document returns the complete HTML document to serve.
-func (r Result) Document() string {
+// scrollCSS is fitCSS for a view of fixed height, such as the phone app's:
+// the message scrolls itself, even if its own styles forbid that.
+const scrollCSS = `html:root{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:auto!important;overflow-x:auto!important}
+html:root>body{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;position:static!important}`
+
+// Document returns the complete HTML document to serve, sized to its
+// content for a frame as tall as the message (the web reader).
+func (r Result) Document() string { return r.document(fitCSS) }
+
+// ScrollingDocument returns the document for a view of fixed height, in
+// which the message scrolls.
+func (r Result) ScrollingDocument() string { return r.document(scrollCSS) }
+
+func (r Result) document(layout string) string {
 	return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">" +
 		"<meta name=\"viewport\" content=\"width=device-width\"><style>" + baseCSS + "</style><style>" + r.Styles +
-		"</style><style>" + fitCSS + "</style></head><body>" + r.Body + "</body></html>"
+		"</style><style>" + layout + "</style></head><body>" + r.Body + "</body></html>"
 }

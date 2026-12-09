@@ -183,7 +183,11 @@ func (s *Server) messageHTML(w http.ResponseWriter, r *http.Request) error {
 	})
 	sandboxHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, err := io.WriteString(w, res.Document())
+	doc := res.Document()
+	if r.URL.Query().Get("scroll") == "1" { // a view of fixed height (the phone app)
+		doc = res.ScrollingDocument()
+	}
+	_, err := io.WriteString(w, doc)
 	return err
 }
 

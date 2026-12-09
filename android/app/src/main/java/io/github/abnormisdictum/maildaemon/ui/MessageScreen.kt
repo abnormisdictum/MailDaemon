@@ -256,7 +256,7 @@ fun MessageScreen(m: AppModel, mail: MailModel, id: String) {
                     }
                     HorizontalDivider()
                     if (html && webViewAvailable(context)) {
-                        MailWebView(m.api, m.store.serverUrl, "/mail/messages/${d.id}/html" + if (external) "?external=1" else "", Modifier.weight(1f).fillMaxWidth())
+                        MailWebView(m.api, m.store.serverUrl, "/mail/messages/${d.id}/html?scroll=1" + if (external) "&external=1" else "", Modifier.weight(1f).fillMaxWidth())
                     } else {
                         SelectionContainer {
                             Text(d.textBody.ifBlank { "(no text)" }, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)

@@ -104,6 +104,15 @@ func TestHTMLView(t *testing.T) {
 	}
 
 	// Allowed: remote content through the proxy, never directly.
+	// The web reader sizes its frame to the message; the phone app's view
+	// has a fixed height, so there the message scrolls itself.
+	if !strings.Contains(doc, "overflow-y:hidden!important") {
+		t.Fatal("the web reader's document must not scroll by itself")
+	}
+	if _, scrolling := admin.get("/api/v1/mail/messages/" + msgID + "/html?scroll=1&external=1"); !strings.Contains(scrolling, "overflow-y:auto!important") ||
+		strings.Contains(scrolling, "overflow-y:hidden!important") {
+		t.Fatal("the phone app's document must scroll")
+	}
 	_, doc = admin.get("/api/v1/mail/messages/" + msgID + "/html?external=1")
 	if strings.Contains(doc, `src="`+remote.URL) || strings.Contains(doc, "open.gif") {
 		t.Fatalf("allowed document loads directly or keeps the tracker:\n%s", doc)
