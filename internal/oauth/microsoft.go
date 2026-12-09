@@ -66,6 +66,11 @@ type Token struct {
 	RefreshToken string
 	Expires      time.Time
 	Email        string // from the ID token; "" after a refresh
+	// Names lists every address the ID token gives for the account (email,
+	// preferred_username, upn), best first. Outlook signs in an IMAP or SMTP
+	// user only under the mailbox's own address, which may be any of them.
+	Names    []string
+	Personal bool // a personal Microsoft account (Outlook.com, Hotmail)
 }
 
 // ErrPending means the user has not finished signing in yet.
@@ -155,7 +160,11 @@ type tokenResponse struct {
 func (r tokenResponse) token() *Token {
 	t := &Token{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken,
 		Expires: time.Now().Add(time.Duration(r.ExpiresIn) * time.Second)}
-	t.Email = emailFromIDToken(r.IDToken)
+	c := idClaims(r.IDToken)
+	t.Names, t.Personal = c.names(), c.Tid == personalTenant
+	if len(t.Names) > 0 {
+		t.Email = t.Names[0]
+	}
 	return t
 }
 
@@ -193,26 +202,47 @@ func (m Microsoft) Refresh(ctx context.Context, refreshToken string) (*Token, er
 	return t, nil
 }
 
-// emailFromIDToken reads the email from an ID token received directly from
-// Microsoft's token endpoint over TLS (so its signature need not be checked).
-func emailFromIDToken(idToken string) string {
+// personalTenant is the tenant of every personal Microsoft account.
+const personalTenant = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+type claims struct {
+	Email             string `json:"email"`
+	PreferredUsername string `json:"preferred_username"`
+	UPN               string `json:"upn"`
+	Tid               string `json:"tid"`
+}
+
+// names returns the addresses in the claims, without repeats.
+func (c claims) names() []string {
+	var out []string
+	for _, n := range []string{c.Email, c.PreferredUsername, c.UPN} {
+		n = strings.TrimSpace(n)
+		if !strings.Contains(n, "@") {
+			continue
+		}
+		dup := false
+		for _, o := range out {
+			dup = dup || strings.EqualFold(o, n)
+		}
+		if !dup {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// idClaims reads an ID token received directly from Microsoft's token
+// endpoint over TLS (so its signature need not be checked).
+func idClaims(idToken string) claims {
+	var c claims
 	parts := strings.Split(idToken, ".")
 	if len(parts) < 2 {
-		return ""
+		return c
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		return c
 	}
-	var claims struct {
-		Email             string `json:"email"`
-		PreferredUsername string `json:"preferred_username"`
-	}
-	if json.Unmarshal(payload, &claims) != nil {
-		return ""
-	}
-	if claims.Email != "" {
-		return claims.Email
-	}
-	return claims.PreferredUsername
+	_ = json.Unmarshal(payload, &c)
+	return c
 }

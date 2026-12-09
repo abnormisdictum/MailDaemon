@@ -243,6 +243,7 @@ input:disabled { background: var(--surface-2); color: var(--muted); }
 input[type="checkbox"] { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }
 
 .form-error {
+  white-space: pre-line;
   background: var(--danger-soft);
   color: var(--danger);
   border-radius: 6px;
@@ -343,7 +344,7 @@ td.actions button + button { margin-left: 0.25rem; }
 
 .banner.info { background: var(--accent-soft); color: var(--accent); }
 
-.result { font-size: 0.875rem; margin-top: 0.5rem; }
+.result { font-size: 0.875rem; margin-top: 0.5rem; white-space: pre-line; }
 .result.ok { color: var(--success); }
 .result.bad { color: var(--danger); }
 

@@ -178,9 +178,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Mail (each user's own accounts and messages).
 	mux.HandleFunc("GET /api/v1/mail/accounts", s.authed(anyUser, s.listAccounts))
-	mux.HandleFunc("POST /api/v1/mail/accounts", s.authed(anyUser, s.createAccount))
+	mux.HandleFunc("POST /api/v1/mail/accounts", s.authed(anyUser, s.slow(time.Minute, s.createAccount)))
 	mux.HandleFunc("POST /api/v1/mail/accounts/test", s.authed(anyUser, s.slow(time.Minute, s.testAccount)))
-	mux.HandleFunc("PUT /api/v1/mail/accounts/{id}", s.authed(anyUser, s.updateAccount))
+	mux.HandleFunc("PUT /api/v1/mail/accounts/{id}", s.authed(anyUser, s.slow(time.Minute, s.updateAccount)))
 	mux.HandleFunc("DELETE /api/v1/mail/accounts/{id}", s.authed(anyUser, s.deleteAccount))
 	mux.HandleFunc("POST /api/v1/mail/accounts/{id}/sync", s.authed(anyUser, s.syncAccountNow))
 	mux.HandleFunc("GET /api/v1/mail/mailboxes", s.authed(anyUser, s.listMailboxes))

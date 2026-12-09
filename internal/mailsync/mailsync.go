@@ -346,6 +346,10 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	}
 	defer c.Close()
 	if err := c.Authenticate(ep); err != nil {
+		if ep.OAuthToken != "" {
+			return st, fmt.Errorf("IMAP: %w. Outlook refuses the sign-in when IMAP is off for the mailbox (Outlook.com: Settings → Mail → Forwarding and IMAP), "+
+				"when the username is not the mailbox's address, or when the Microsoft sign-in was for another account; edit the account and test it to find out which", err)
+		}
 		return st, fmt.Errorf("IMAP: %w", err)
 	}
 	if err := w.applyIMAPOps(ctx, a, c); err != nil {

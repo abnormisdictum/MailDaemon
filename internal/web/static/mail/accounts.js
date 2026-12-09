@@ -197,6 +197,10 @@ export function accountEditor(ctx) {
     out.replaceChildren(h("p", { class: "muted small" }, "Connecting to both servers…"));
     try {
       const r = await api("POST", "/mail/accounts/test", payload(form, a));
+      if (r.username && form.elements.in_username.value !== r.username) {
+        // Outlook knows the mailbox by another of the account's addresses.
+        form.elements.in_username.value = r.username;
+      }
       const line = (label, c) => h("p", { class: "result " + (c.ok ? "ok" : "bad") }, `${label}: ${c.detail}`);
       out.replaceChildren(line("Incoming", r.incoming), line("Outgoing", r.smtp));
     } catch (err) {

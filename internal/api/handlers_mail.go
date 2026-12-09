@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -188,6 +189,11 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) error {
 	}
 	empty := ""
 	if a.AuthMethod == "oauth_microsoft" {
+		if tok := s.peekFlow(req.OAuthFlowID, p.User.ID); tok != nil {
+			if err := s.verifyMicrosoft(r.Context(), &a, tok); err != nil {
+				return err
+			}
+		}
 		tok, err := s.takeFlow(req.OAuthFlowID, p.User.ID)
 		if err != nil {
 			return err
@@ -217,6 +223,20 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) error {
 	var req accountRequest
 	if err := decode(w, r, &req); err != nil {
 		return err
+	}
+	// A new Microsoft sign-in: check the mailbox before saving, outside the
+	// transaction, and keep the address Outlook knows it by.
+	if req.AuthMethod == "oauth_microsoft" && req.OAuthFlowID != "" {
+		if tok := s.peekFlow(req.OAuthFlowID, current(r).User.ID); tok != nil {
+			var probe store.MailAccount
+			if _, _, err := req.apply(&probe); err != nil {
+				return err
+			}
+			if err := s.verifyMicrosoft(r.Context(), &probe, tok); err != nil {
+				return err
+			}
+			req.InUsername, req.SMTPUsername = probe.InUsername, probe.SMTPUsername
+		}
 	}
 	var a *store.MailAccount
 	err := s.withMail(r, func(tx *store.Tx) error {
@@ -302,9 +322,10 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var token string
+	var msTok *oauth.Token // a new Microsoft sign-in, with the account's addresses
 	if a.AuthMethod == "oauth_microsoft" {
 		if tok := s.peekFlow(req.OAuthFlowID, p.User.ID); tok != nil {
-			token = tok.AccessToken
+			token, msTok = tok.AccessToken, tok
 		} else if req.AccountID != "" {
 			var stored *store.MailAccount
 			if err := s.withMail(r, func(tx *store.Tx) (err error) {
@@ -363,10 +384,19 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 	defer cancel()
 
 	var in, out checkResult
+	if token != "" {
+		// Find the address Outlook knows the mailbox by first: the outgoing
+		// test uses it too.
+		ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername, OAuthToken: token}
+		a.InUsername, in = microsoftIncoming(ctx, dialer, ep, a.InProtocol, maxBytes, msTok)
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		if token != "" {
+			return
+		}
 		ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername,
 			Password: str(inPass), OAuthToken: token}
 		in = checkIncoming(ctx, dialer, ep, a.InProtocol, maxBytes)
@@ -385,8 +415,86 @@ func (s *Server) testAccount(w http.ResponseWriter, r *http.Request) error {
 		}
 	}()
 	wg.Wait()
-	writeJSON(w, http.StatusOK, map[string]checkResult{"incoming": in, "smtp": out})
+	res := map[string]any{"incoming": in, "smtp": out}
+	if token != "" && in.OK {
+		res["username"] = a.InUsername // the address that worked, for the form
+	}
+	writeJSON(w, http.StatusOK, res)
 	return nil
+}
+
+// verifyMicrosoft signs in to a Microsoft mailbox before it is saved, and
+// settles its username on the address Outlook knows it by. A refusal stops
+// the save with an explanation; a server that cannot be reached does not.
+func (s *Server) verifyMicrosoft(ctx context.Context, a *store.MailAccount, tok *oauth.Token) error {
+	dialer, maxBytes, err := s.sync.Policy(ctx)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	ep := mailclient.Endpoint{Host: a.InHost, Port: a.InPort, Security: a.InSecurity, Username: a.InUsername, OAuthToken: tok.AccessToken}
+	user, res := microsoftIncoming(ctx, dialer, ep, a.InProtocol, maxBytes, tok)
+	if !res.OK && strings.HasPrefix(res.Detail, "Outlook refused") {
+		return badRequest("oauth_flow_id", res.Detail)
+	}
+	if user != a.InUsername {
+		if a.SMTPUsername == "" || strings.EqualFold(a.SMTPUsername, a.InUsername) {
+			a.SMTPUsername = user
+		}
+		a.InUsername = user
+	}
+	return nil
+}
+
+// microsoftIncoming signs in to a Microsoft mailbox with a token. Outlook
+// accepts the token only together with the mailbox's own address, so after
+// the username in the form it tries each address Microsoft gave for the
+// account. It returns the username that worked (else the one in the form)
+// and, when none did, an explanation of what Outlook's refusal can mean.
+func microsoftIncoming(ctx context.Context, d mailclient.Dialer, ep mailclient.Endpoint, protocol string, maxBytes int64, tok *oauth.Token) (string, checkResult) {
+	names := []string{ep.Username}
+	personal := false
+	if tok != nil {
+		personal = tok.Personal
+		for _, n := range tok.Names {
+			if !slices.ContainsFunc(names, func(o string) bool { return strings.EqualFold(o, n) }) {
+				names = append(names, n)
+			}
+		}
+	}
+	var last checkResult
+	var tried []string
+	for _, n := range names {
+		if n == "" {
+			continue
+		}
+		e := ep
+		e.Username = n
+		last = checkIncoming(ctx, d, e, protocol, maxBytes)
+		if last.OK {
+			return n, last
+		}
+		tried = append(tried, n)
+		if !strings.Contains(last.Detail, "sign-in failed") {
+			return ep.Username, last // not a refusal: no use trying other names
+		}
+	}
+	last.Detail = microsoftRefusal(tried, personal, last.Detail)
+	return ep.Username, last
+}
+
+// microsoftRefusal explains Outlook's answer to a refused sign-in, which is
+// the same whatever the cause.
+func microsoftRefusal(tried []string, personal bool, detail string) string {
+	imap := "IMAP is off for the mailbox. For Outlook.com, Hotmail and Live accounts it is off until you turn it on: in Outlook on the web open Settings → Mail → Forwarding and IMAP and turn on “Let devices and apps use IMAP”, then Save."
+	if !personal {
+		imap = "IMAP is off for the mailbox. For a work or school mailbox, the organization's Microsoft 365 administrator must allow IMAP for it (and for a personal Outlook.com mailbox, Settings → Mail → Forwarding and IMAP → “Let devices and apps use IMAP”)."
+	}
+	return "Outlook refused the sign-in for " + strings.Join(tried, " and ") + " (" + detail + "). Outlook gives this same answer for several causes:\n" +
+		"1. " + imap + "\n" +
+		"2. You signed in to Microsoft with a different account than the mailbox you are adding: the code page may use the account already signed in in that browser. Sign in again from a private window and choose the right account.\n" +
+		"3. The Microsoft account has no Outlook mailbox, for example one that uses another provider's address."
 }
 
 func checkIncoming(ctx context.Context, d mailclient.Dialer, ep mailclient.Endpoint, protocol string, maxBytes int64) checkResult {
