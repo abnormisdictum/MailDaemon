@@ -108,8 +108,12 @@ func (c Client) Models(ctx context.Context) ([]string, error) {
 
 // Message is one chat message.
 type Message struct {
-	Role    string `json:"role"` // system, user, assistant
+	Role    string `json:"role"` // system, user, assistant, tool
 	Content string `json:"content"`
+	// For tool calling (see ChatTools): the calls an assistant message
+	// makes, and the call a tool message answers.
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
 }
 
 // Chat returns the model's reply.

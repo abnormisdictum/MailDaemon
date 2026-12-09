@@ -139,7 +139,7 @@ export function assistant(ctx) {
           const visible = visibleAnswer(e.partial || "");
           if (visible) parts.push(h("p", { class: "ai-text" }, visible));
           parts.push(h("p", { class: "muted small" }, visible !== (e.partial || "").trim() ? "Preparing a proposal…"
-            : e.partial ? "Writing…" : e.thinking ? "The model is thinking…" : "Searching your mail and asking the model…"));
+            : e.partial ? "Writing…" : e.status ? e.status : e.thinking ? "The model is thinking…" : "Searching your mail and asking the model…"));
         } else if (e.error) {
           parts.push(h("p", { class: "result bad" }, e.error));
         } else {
@@ -148,9 +148,11 @@ export function assistant(ctx) {
           if (e.sources?.length) {
             parts.push(h("div", { class: "ai-sources" }, h("span", { class: "muted small" }, "Sources: "),
               e.sources.map((d, i) => h("button", { type: "button", class: "small", title: `${d.from_name || d.from_address}, ${fmtDateTime(d.date)}`,
-                onclick: () => { close(); ctx.openMessage(d.id); } }, `[${i + 1}] ${d.subject || "(no subject)"}`))));
+                onclick: () => { close(); ctx.openMessage(d.id); } }, `[${d.ref || i + 1}] ${d.subject || "(no subject)"}`))));
           }
-          parts.push(h("p", { class: "muted small" }, e.search === "semantic" ? "Messages found by meaning (semantic search) and by keywords." : "Messages found by keywords."));
+          parts.push(h("p", { class: "muted small" }, e.search === "tools"
+            ? `The assistant searched your mail itself (${e.tool_calls || 0} ${e.tool_calls === 1 ? "search" : "searches"}).`
+            : e.search === "semantic" ? "Messages found by meaning (semantic search) and by keywords." : "Messages found by keywords."));
           if (e.search_note) parts.push(h("p", { class: "small warn-text" }, e.search_note));
           parts.push(aiNote(e.model));
         }
@@ -181,14 +183,19 @@ export function assistant(ctx) {
         question.value = "";
         const body = { question: q, model: v.model, message_id: v.use_open ? messageId : "",
           account_id: v.scope.startsWith("a:") ? v.scope.slice(2) : "",
-          mailbox_id: v.scope.startsWith("m:") ? v.scope.slice(2) : "" };
+          mailbox_id: v.scope.startsWith("m:") ? v.scope.slice(2) : "",
+          time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "" };
         try {
-          const r = await apiStream("/ai/ask", body, streamText((t, thinking) => {
+          const onText = streamText((t, thinking) => {
             Object.assign(entry, { partial: t, thinking });
             drawHistory();
             history.lastChild?.scrollIntoView({ block: "nearest" });
-          }));
-          Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources || [], model: r.model, search: r.search,
+          });
+          const r = await apiStream("/ai/ask", body, (ev) => {
+            if (ev.type === "status") { entry.status = ev.text; drawHistory(); }
+            onText(ev);
+          });
+          Object.assign(entry, { pending: false, answer: r.answer, sources: r.sources || [], model: r.model, search: r.search, tool_calls: r.tool_calls,
             search_note: r.search_note, proposal: r.proposal || null });
         } catch (err) {
           Object.assign(entry, { pending: false, error: err.message });

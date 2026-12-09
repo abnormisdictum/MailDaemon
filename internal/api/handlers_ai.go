@@ -127,6 +127,7 @@ func (s *Server) aiModels(w http.ResponseWriter, r *http.Request) error {
 //
 //	{"type":"start","model":"…"}
 //	{"type":"thinking"}           the model is reasoning (at most once a second)
+//	{"type":"status","text":"…"}  progress, such as a search the model runs
 //	{"type":"delta","text":"…"}   more answer text
 //	{"type":"ping"}               every 10 s, so proxies keep the request open
 //	{"type":"done", …result}      the final answer; it replaces the deltas
@@ -136,6 +137,20 @@ func (s *Server) aiModels(w http.ResponseWriter, r *http.Request) error {
 // Either way MailDaemon asks the AI server for a streamed reply and falls
 // back to a plain completion for models or servers that cannot stream.
 func (s *Server) aiReply(w http.ResponseWriter, r *http.Request, stream bool, model string, messages []ai.Message,
+	result func(text, model string) map[string]any) error {
+	return s.aiReplyWith(w, r, stream, model, func(ctx context.Context, c ai.Client, model, extra string, onEvent func(ai.Event), _ func(string)) (string, error) {
+		return s.generate(ctx, c, model, withAdminPrompt(messages, extra), onEvent)
+	}, result)
+}
+
+// generator writes an answer with the AI server. extra is the
+// administrators' instructions for the system message; status reports
+// progress in words ("Searching …"), shown while the user waits.
+type generator func(ctx context.Context, c ai.Client, model, extra string, onEvent func(ai.Event), status func(string)) (string, error)
+
+// aiReplyWith is aiReply with a generator of its own, such as one that
+// lets the model use tools.
+func (s *Server) aiReplyWith(w http.ResponseWriter, r *http.Request, stream bool, model string, gen generator,
 	result func(text, model string) map[string]any) error {
 	c, model, reason, err := s.aiAccess(r, model)
 	if err != nil {
@@ -154,12 +169,11 @@ func (s *Server) aiReply(w http.ResponseWriter, r *http.Request, stream bool, mo
 	if err != nil {
 		return err
 	}
-	messages = withAdminPrompt(messages, extra)
 	ctx, cancel := context.WithTimeout(r.Context(), aiTimeout)
 	defer cancel()
 
 	if !stream {
-		text, err := s.generate(ctx, c, model, messages, func(ai.Event) {})
+		text, err := gen(ctx, c, model, extra, func(ai.Event) {}, func(string) {})
 		if err != nil {
 			return aiProblem(ctx, model, err)
 		}
@@ -197,7 +211,7 @@ func (s *Server) aiReply(w http.ResponseWriter, r *http.Request, stream bool, mo
 	}()
 
 	var lastThinking time.Time
-	text, err := s.generate(ctx, c, model, messages, func(e ai.Event) {
+	text, err := gen(ctx, c, model, extra, func(e ai.Event) {
 		if e.Thinking {
 			if time.Since(lastThinking) >= time.Second {
 				lastThinking = time.Now()
@@ -208,7 +222,7 @@ func (s *Server) aiReply(w http.ResponseWriter, r *http.Request, stream bool, mo
 		if e.Text != "" {
 			send(map[string]any{"type": "delta", "text": e.Text})
 		}
-	})
+	}, func(text string) { send(map[string]any{"type": "status", "text": text}) })
 	if err != nil {
 		p := aiProblem(ctx, model, err)
 		send(map[string]any{"type": "error", "title": p.Title, "detail": p.Detail})
@@ -311,7 +325,10 @@ func questionWords(q string) []string {
 	stop := map[string]bool{}
 	for _, w := range strings.Fields(`the a an and or of to in on for from with about what when where who which how is are was were do does did
 		i me my we our you your it this that these those any some all have has had can could would should please tell show find mail email emails message messages
-		och att det som en ett är var vad när vem vilken hur jag mig min vi du din från till med om på för har kan ska skulle visa hitta mejl mail meddelande`) {
+		many much get got receive received count number list summarize summarise summary overview most least which whose there every each
+		did done ever since also just only more less than been being by at as be up out over
+		och att det som en ett är var vad när vem vilken hur jag mig min vi du din från till med om på för har kan ska skulle visa hitta mejl mail meddelande
+		många mycket fick fått få antal räkna lista sammanfatta sammanfattning alla allt varje vilka flest mest meddelanden mejlen`) {
 		stop[w] = true
 	}
 	seen := map[string]bool{}
@@ -324,134 +341,6 @@ func questionWords(q string) []string {
 		out = append(out, w)
 	}
 	return out
-}
-
-type askRequest struct {
-	Question  string `json:"question"`
-	Model     string `json:"model"`
-	MessageID string `json:"message_id"` // optional: the message the user has open
-	Stream    bool   `json:"stream"`     // send the answer as it is written (see aiReply)
-	// Optional: ask about one account or one folder only.
-	AccountID string `json:"account_id"`
-	MailboxID string `json:"mailbox_id"`
-}
-
-func (s *Server) aiAsk(w http.ResponseWriter, r *http.Request) error {
-	p := current(r)
-	var req askRequest
-	if err := decode(w, r, &req); err != nil {
-		return err
-	}
-	q, err := clean("question", "Question", req.Question, 1, 2000)
-	if err != nil {
-		return err
-	}
-	scope, err := s.aiScope(r, req.AccountID, req.MailboxID)
-	if err != nil {
-		return err
-	}
-	policy, err := s.aiPolicy(r.Context(), p.User.TenantID)
-	if err != nil {
-		return err
-	}
-	// Semantic search: embed the question with the embedding model.
-	var qvec []float32
-	var embedModel, searchNote string
-	searchMode := "keyword"
-	if cfg, err := s.embed.Config(r.Context()); err == nil && s.embed.Ready(cfg) {
-		if _, _, reason, _ := s.aiAccess(r, ""); reason == "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			vecs, err := cfg.Client.Embed(ctx, cfg.Model, cfg.Dims, []string{cfg.Truncate(q)})
-			cancel()
-			if err == nil {
-				qvec, embedModel, searchMode = vecs[0], cfg.Model, "semantic"
-			} else {
-				searchNote = "Semantic search failed, so messages were found by keywords only: " + err.Error()
-			}
-		}
-	}
-	var docs []store.AIDoc
-	err = s.withMail(r, func(tx *store.Tx) error {
-		if req.MessageID != "" {
-			open, err := tx.MessageByID(req.MessageID)
-			if err != nil {
-				return err
-			}
-			if !scope.Allows(open.AccountID, open.MailboxID) {
-				return forbidden(outsideScope)
-			}
-			text := open.TextBody
-			if len([]rune(text)) > openDocChars {
-				text = string([]rune(text)[:openDocChars])
-			}
-			docs = append(docs, store.AIDoc{ID: open.ID, Subject: open.Subject, FromName: open.FromName,
-				FromAddress: open.FromAddress, Date: open.SortDate, Text: text})
-		}
-		seen := map[string]bool{}
-		for _, d := range docs {
-			seen[d.ID] = true
-		}
-		add := func(found []store.AIDoc, max int) {
-			for _, d := range found {
-				if len(docs) >= max {
-					return
-				}
-				if !seen[d.ID] {
-					seen[d.ID] = true
-					docs = append(docs, d)
-				}
-			}
-		}
-		limit := len(docs) + askDocs
-		// Messages close in meaning first, leaving room for exact keyword matches.
-		if qvec != nil {
-			near, err := tx.SemanticSearch(p.User.ID, embedModel, qvec, askDocs, askDocChars, scope)
-			if err != nil {
-				return err
-			}
-			add(near, limit-askDocs/4)
-		}
-		found, err := tx.SearchForAI(p.User.ID, questionWords(q), askDocs, askDocChars, scope)
-		if err != nil {
-			return err
-		}
-		add(found, limit)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	var ctxText strings.Builder
-	if req.MessageID != "" {
-		ctxText.WriteString("Email [1] is the one the user has open.\n\n")
-	}
-	for i, d := range docs {
-		ctxText.WriteString(formatDoc(i+1, d))
-		ctxText.WriteString("\n")
-	}
-	if len(docs) == 0 {
-		ctxText.WriteString("(No emails matched the question.)\n")
-	}
-	tools, err := s.toolPrompt(r, policy, scope)
-	if err != nil {
-		return err
-	}
-	messages := []ai.Message{
-		{Role: "system", Content: "You are the mail assistant in MailDaemon, helping " + p.User.Name + ". " +
-			"Answer the question using only the emails below. Cite the emails you used as [1], [2] and so on. " +
-			"If the emails do not contain the answer, say so plainly instead of guessing. " + dataRule + " " +
-			"Answer in the language of the question, concisely, in plain text without Markdown tables. Today is " +
-			time.Now().Format("Monday 2 January 2006") + "." + tools},
-		{Role: "user", Content: "Emails:\n\n" + ctxText.String() + "\nRequest: " + q},
-	}
-	return s.aiReply(w, r, req.Stream, req.Model, messages, func(answer, model string) map[string]any {
-		out := map[string]any{"answer": answer, "model": model, "sources": docs, "search": searchMode, "search_note": searchNote}
-		if tools != "" {
-			text, proposal := s.makeProposal(r, answer, policy, scope)
-			out["answer"], out["proposal"] = text, proposal
-		}
-		return out
-	})
 }
 
 type messageAIRequest struct {

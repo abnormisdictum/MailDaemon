@@ -38,6 +38,7 @@ const ORG_ROUTES = {
   ],
 };
 const ACCOUNT_ROUTE = { path: "/account", title: "Account", icon: "account-cog-outline", view: accountView };
+const CONSENT_PATH = "/oauth/consent";
 
 // routesFor lists the pages of the organization the user works in, then, for
 // platform administrators, the system pages.
@@ -107,7 +108,7 @@ function render() {
   }
   if (!state.me) {
     if (path !== "/login") {
-      if (path !== "/" && path !== "/setup") sessionStorage.setItem("after-login", path);
+      if (path !== "/" && path !== "/setup") sessionStorage.setItem("after-login", path + (path === CONSENT_PATH ? location.search : ""));
       history.replaceState(null, "", "/login");
     }
     setTitle("Sign in");
@@ -122,6 +123,10 @@ function render() {
     if (path !== "/security-setup") history.replaceState(null, "", "/security-setup");
     setTitle("Set up two-factor authentication");
     return mount(forcedMFAView());
+  }
+  if (path === CONSENT_PATH) {
+    setTitle("Connect an AI client");
+    return mount(consentView());
   }
   const routes = routesFor();
   let route = path === ACCOUNT_ROUTE.path ? ACCOUNT_ROUTE : routes.find((r) => r.path === path);
@@ -514,6 +519,103 @@ function pushCard() {
   return card;
 }
 
+// mcpCard lists the AI clients connected to the user's mail through the
+// MCP server, and creates personal access tokens.
+function mcpCard() {
+  const card = h("section", { class: "card", id: "ai-clients" }, h("h2", null, icon("creation", { size: 22 }), "AI clients (MCP)"),
+    h("p", { class: "muted" }, "Loading…"));
+  const copy = (text, what) => navigator.clipboard?.writeText(text).then(() => toast(`${what} copied.`));
+  const load = async () => {
+    const st = await api("GET", "/me/mcp");
+    const url = h("code", { class: "redirect-url" }, st.url);
+    const intro = h("p", { class: "muted" }, "Connect an AI client such as Claude or Home Assistant to search and read your mail. " +
+      "It can only read, within your AI settings above, and cannot change or send anything. Your mail is then processed by that client's AI service.");
+    if (!st.available) {
+      card.replaceChildren(card.firstChild, intro, h("p", null, st.reason));
+      return;
+    }
+    const list = st.grants.length ? table([
+      { label: "Client", cell: (g) => h("div", null, h("div", { class: "cell-main" }, g.name),
+          h("div", { class: "cell-sub" }, g.kind === "oauth" ? `Signed in with OAuth${g.redirect_uri ? ` · ${hostOf(g.redirect_uri)}` : ""}` : "Access token")) },
+      { label: "Created", cell: (g) => fmtDate(g.created_at) },
+      { label: "Last used", cell: (g) => g.last_used_at ? h("div", null, fmtAgo(g.last_used_at), h("div", { class: "cell-sub" }, g.last_ip)) : "never" },
+      { label: "Expires", cell: (g) => g.kind === "oauth" ? `${fmtDate(g.expires_at)} unless used` : fmtDate(g.expires_at) },
+      { label: "", className: "actions", cell: (g) => h("button", { class: "small danger", onclick: () => confirmAction({
+          title: `Disconnect ${g.name}?`, message: "The client can no longer read your mail. It must be connected again to use it.",
+          confirmLabel: "Disconnect",
+          action: async () => { await api("DELETE", `/me/mcp/grants/${g.id}`); toast(`${g.name} disconnected.`); await load(); },
+        }) }, "Disconnect") },
+    ], st.grants, "") : h("p", null, "No AI client is connected.");
+    const create = h("button", { type: "button", onclick: () => tokenDialog(st.url, load) }, "Create an access token");
+    card.replaceChildren(card.firstChild, intro,
+      h("p", null, "Server address: ", url, " ", iconButton("content-copy", "Copy the server address", () => copy(st.url, "Address"), { cls: "small" })),
+      h("p", { class: "muted small" }, "Clients that support OAuth (such as Claude) need only this address: they open a page here where you approve them. " +
+        "For other clients, create an access token and send it as Authorization: Bearer <token>."),
+      list, h("div", { class: "form-actions start mt" }, create));
+  };
+  const hostOf = (u) => { try { return new URL(u).host || u; } catch { return u; } };
+  load().catch((err) => card.append(h("p", { class: "result bad" }, err.message)));
+  return card;
+}
+
+function tokenDialog(url, done) {
+  openDialog("Create an access token", (close) => {
+    const form = h("form", null, formError(),
+      field({ label: "Name", name: "name", required: true, maxlength: 100, placeholder: "Home Assistant", help: "So you recognize it later." }),
+      field({ label: "Valid for", name: "days", type: "select", value: "90", options: [["30", "30 days"], ["90", "90 days"], ["365", "One year"]] }),
+      h("div", { class: "form-actions" }, h("button", { type: "button", onclick: close }, "Cancel"),
+        h("button", { type: "submit", class: "primary", "data-busy": "Creating…" }, "Create")));
+    bindForm(form, async (v) => {
+      const r = await api("POST", "/me/mcp/tokens", { name: v.name, days: Number(v.days) });
+      const token = h("code", { class: "redirect-url" }, r.token);
+      const example = JSON.stringify({ mcpServers: { maildaemon: { type: "http", url, headers: { Authorization: `Bearer ${r.token}` } } } }, null, 2);
+      form.replaceWith(h("div", null,
+        h("p", null, "Copy the token now: it is not shown again. Anyone with it can read your mail until it expires or you disconnect it."),
+        h("p", null, token, " ", iconButton("content-copy", "Copy the token", () =>
+          navigator.clipboard?.writeText(r.token).then(() => toast("Token copied.")), { cls: "small" })),
+        h("p", { class: "muted small" }, "For example, in a client configured with JSON:"),
+        h("pre", { class: "code-block" }, example),
+        h("div", { class: "form-actions" }, h("button", { type: "button", class: "primary", onclick: close }, "Done"))));
+      done().catch(() => {});
+    });
+    return form;
+  });
+}
+
+// consentView asks the user to allow an AI client (OAuth) to read their mail.
+function consentView() {
+  const request = new URLSearchParams(location.search).get("request") || "";
+  const body = h("div", null, h("p", { class: "muted" }, "Loading…"));
+  const go = (redirect) => { location.assign(redirect); };
+  const decide = async (allow, btn) => {
+    btn.disabled = true;
+    try {
+      const r = await api("POST", "/oauth/consent", { request, allow });
+      body.replaceChildren(h("p", null, allow ? "Allowed. Returning to the AI client…" : "Cancelled. Returning to the AI client…"));
+      go(r.redirect);
+    } catch (err) {
+      btn.disabled = false;
+      body.append(h("p", { class: "result bad" }, err.message));
+    }
+  };
+  api("GET", `/oauth/consent?request=${encodeURIComponent(request)}`).then((d) => {
+    const allow = h("button", { type: "button", class: "primary", disabled: !d.available, onclick: () => decide(true, allow) }, "Allow");
+    const deny = h("button", { type: "button", onclick: () => decide(false, deny) }, "Cancel");
+    body.replaceChildren(...[
+      h("p", null, h("strong", null, d.client_name), " wants to read your mail."),
+      h("ul", null,
+        h("li", null, `Signed in as ${d.user}${d.organization ? ` in ${d.organization}` : ""}.`),
+        h("li", null, "It can search, count and read your messages, within your AI settings. It cannot change, delete or send anything."),
+        h("li", null, "Your mail is then processed by that client's AI service."),
+        h("li", null, "You can disconnect it at any time on your Account page.")),
+      h("p", { class: "muted small" }, "After you answer, you go to ", h("code", null, d.redirect_host), ". The name above is given by the client itself: " +
+        "allow only if you just asked an AI client you trust to connect to MailDaemon."),
+      d.available ? null : h("p", { class: "result bad" }, d.reason),
+      h("div", { class: "form-actions" }, deny, allow)].filter(Boolean));
+  }).catch((err) => body.replaceChildren(h("p", { class: "result bad" }, err.message)));
+  return authLayout([h("h1", null, "Connect an AI client"), body]);
+}
+
 async function accountView(main) {
   const me = state.me;
   main.append(pageHead("Account", "Your profile, password, two-factor authentication, appearance and signed-in devices."));
@@ -545,6 +647,7 @@ async function accountView(main) {
   const ai = hasMail() ? h("section", { class: "card", id: "ai" }, h("h2", null, "AI"), h("p", { class: "muted" }, "Loading…")) : null;
   if (ai) aiSettingsCard().then((card) => ai.replaceWith(card)).catch((err) => ai.append(h("p", { class: "result bad" }, err.message)));
   const phones = hasMail() ? pushCard() : null;
+  const mcp = hasMail() ? mcpCard() : null;
 
   main.append(
     h("section", { class: "card" }, h("h2", null, "Profile"), h("p", { class: "muted" }, "How you appear to others."), profile),
@@ -555,6 +658,7 @@ async function accountView(main) {
     h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
     ai,
     phones,
+    mcp,
     h("section", { class: "card", id: "sessions" }, h("h2", null, "Signed-in devices"),
       h("p", { class: "muted" }, "Sign out any device you do not recognize."), sessions));
 
@@ -1055,6 +1159,10 @@ const ACTION_LABEL = {
   "auth.login_failed": "Failed sign-in",
   "auth.sso_failed": "Failed single sign-on",
   "push.device_added": "Added a phone for notifications",
+  "mcp.token_created": "Created an access token for an AI client",
+  "mcp.oauth_granted": "Allowed an AI client to read mail",
+  "mcp.oauth_revoked": "Revoked an AI client",
+  "mcp.grant_revoked": "Disconnected an AI client",
   "push.device_removed": "Removed a phone for notifications",
   "user.sso_linked": "Linked a single sign-on account",
   "auth.mfa_failed": "Failed two-factor check",

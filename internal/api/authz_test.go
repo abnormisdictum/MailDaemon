@@ -40,7 +40,7 @@ func apiRoutes(t *testing.T) []route {
 		out = append(out, route{m[1], m[2], level})
 	}
 	// Every /api/v1 route must be one of the two kinds above.
-	if all := strings.Count(string(src), `mux.HandleFunc("`) - 3; all != len(out) { // healthz, readyz, the /api/ catch-all
+	if all := strings.Count(string(src), `mux.HandleFunc("`) - 4; all != len(out) { // healthz, readyz, /oauth/authorize, the /api/ catch-all
 		t.Fatalf("found %d API routes, but api.go registers %d: a route uses neither s.handle nor s.authed", len(out), all)
 	}
 	if len(out) < 80 {
@@ -172,6 +172,7 @@ func TestNoRouteReachesAnotherUsersMail(t *testing.T) {
 		"PUT /me/push/devices/{id}":                {body: map[string]any{"name": "x", "endpoint": "https://ntfy.sh/upX", "p256dh": "x", "auth": "x"}},
 		"DELETE /me/push/devices/{id}":             {},
 		"POST /me/push/devices/{id}/test":          {},
+		"DELETE /me/mcp/grants/{id}":               {}, // see TestMCP for another user's grant
 		"POST /ai/proposals/{id}":                  {},
 		"DELETE /ai/proposals/{id}":                {idempotent: true},
 		"PATCH /admin/users/{id}":                  {}, // covered by the tenant tests

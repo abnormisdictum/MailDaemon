@@ -114,17 +114,32 @@ data class Answer(
     val sources: List<Source>,
     val proposal: Proposal?,
     val note: String,
+    /** How the messages were found: "tools" when the assistant searched itself. */
+    val search: String = "",
+    val toolCalls: Int = 0,
 )
 
-suspend fun Api.ask(question: String, accountId: String, mailboxId: String, messageId: String, onText: (String, Boolean) -> Unit): Answer {
+suspend fun Api.ask(
+    question: String,
+    accountId: String,
+    mailboxId: String,
+    messageId: String,
+    onText: (String, Boolean) -> Unit,
+    onStatus: (String) -> Unit = {},
+): Answer {
     val done = stream(
         "/ai/ask",
-        jsonOf("question" to question, "account_id" to accountId, "mailbox_id" to mailboxId, "message_id" to messageId),
+        jsonOf(
+            "question" to question, "account_id" to accountId, "mailbox_id" to mailboxId, "message_id" to messageId,
+            "time_zone" to java.time.ZoneId.systemDefault().id,
+        ),
         onText,
+        onStatus,
     )
     val sources = done["sources"]?.let { json.decodeFromJsonElement(ListSerializer(Source.serializer()), it) }.orEmpty()
     val proposal = done["proposal"]?.takeIf { it is JsonObject }?.let { json.decodeFromJsonElement(Proposal.serializer(), it) }
-    return Answer(done.str("answer"), done.str("model"), sources, proposal, done.str("search_note"))
+    val calls = done["tool_calls"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+    return Answer(done.str("answer"), done.str("model"), sources, proposal, done.str("search_note"), done.str("search"), calls)
 }
 
 suspend fun Api.confirmProposal(id: String): ProposalResult = send("POST", "/ai/proposals/$id")

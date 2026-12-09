@@ -231,6 +231,7 @@ data class AiStatus(
 
 @Serializable
 data class Source(
+    val ref: Int = 0,
     val id: String,
     val subject: String = "",
     @SerialName("from_name") val fromName: String = "",

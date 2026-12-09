@@ -56,6 +56,7 @@ import kotlinx.coroutines.launch
 
 private class Turn(val question: String) {
     var text by mutableStateOf("")
+    var status by mutableStateOf("")
     var answer by mutableStateOf<Answer?>(null)
     var error by mutableStateOf<String?>(null)
     var proposalState by mutableStateOf("") // "", "working", "applied", "cancelled"
@@ -92,7 +93,7 @@ fun AskScreen(m: AppModel, mail: MailModel, start: Screen.Ask) {
         busy = true
         scope.launch {
             try {
-                t.answer = m.api.ask(q, chosen.accountId, chosen.mailboxId, chosen.messageId) { text, _ -> t.text = text }
+                t.answer = m.api.ask(q, chosen.accountId, chosen.mailboxId, chosen.messageId, { text, _ -> t.text = text }, { t.status = it })
                 t.text = t.answer!!.text
             } catch (e: ApiException) {
                 t.error = e.message
@@ -150,7 +151,7 @@ private fun TurnView(m: AppModel, t: Turn) {
             t.error != null -> ErrorText(t.error)
             t.text.isEmpty() && t.answer == null -> Row(verticalAlignment = Alignment.CenterVertically) {
                 SmallSpinner()
-                Text("Thinking…", Modifier.padding(start = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(t.status.ifBlank { "Thinking…" }, Modifier.padding(start = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             else -> SelectionContainer { Text(t.text) }
         }
@@ -178,16 +179,22 @@ private fun TurnView(m: AppModel, t: Turn) {
         } }
         if (a.sources.isNotEmpty()) {
             Text("Messages used", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
-            for (s in a.sources.take(10)) {
+            a.sources.take(10).forEachIndexed { i, s ->
                 Row(Modifier.fillMaxWidth().clickable { m.navigate(Screen.Message(s.id)) }.padding(vertical = 4.dp)) {
                     Text(
-                        "${s.fromName.ifBlank { s.fromAddress }} — ${s.subject.ifBlank { "(no subject)" }}",
+                        "[${if (s.ref > 0) s.ref else i + 1}] ${s.fromName.ifBlank { s.fromAddress }} — ${s.subject.ifBlank { "(no subject)" }}",
                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f),
                     )
                     Text(Format.shortDate(s.date), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(start = 8.dp))
                 }
             }
+        }
+        if (a.search == "tools") {
+            Text(
+                "The assistant searched your mail itself (${a.toolCalls} ${if (a.toolCalls == 1) "search" else "searches"}).",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline,
+            )
         }
         if (a.model.isNotBlank()) Text(a.model, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
     }

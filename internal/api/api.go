@@ -59,6 +59,8 @@ type Server struct {
 
 	push              *push.Notifier
 	oidcHandoffs      ttlStore[ssoHandoff] // single sign-ins finished for the phone app
+	oauthCodes        ttlStore[oauthCode]  // OAuth authorization codes for AI clients (MCP)
+	mcpLimiter        *auth.Limiter        // MCP requests per grant
 	oidcCache         oidc.Cache
 	oidcFlows         ttlStore[oidcFlow] // single sign-ins waiting for the provider
 	oidcAllowLoopback bool               // tests only
@@ -77,7 +79,8 @@ func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mails
 		log: log, store: st, settings: set, version: version, web: web, sync: worker, embed: emb,
 		limiter: auth.NewLimiter(10, 15*time.Minute), aiLimiter: auth.NewLimiter(60, 15*time.Minute),
 		openLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
-		push: push.New(log, st, set, set.Sealer),
+		mcpLimiter: auth.NewLimiter(300, 5*time.Minute),
+		push:       push.New(log, st, set, set.Sealer),
 	}
 }
 
@@ -252,12 +255,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/platform/audit", s.authed(platformAdmin, s.platformAudit))
 	mux.HandleFunc("GET /api/v1/platform/ai/index", s.authed(platformAdmin, s.aiIndexStatus))
 
+	// AI clients (MCP): OAuth consent and personal access tokens. The MCP
+	// server and the OAuth endpoints clients call are in tokenRoutes.
+	mux.HandleFunc("GET /oauth/authorize", s.handle(s.oauthAuthorize))
+	mux.HandleFunc("GET /api/v1/oauth/consent", s.authed(anyUser, s.describeConsent))
+	mux.HandleFunc("POST /api/v1/oauth/consent", s.authed(anyUser, s.consent))
+	mux.HandleFunc("GET /api/v1/me/mcp", s.authed(anyUser, s.mcpStatus))
+	mux.HandleFunc("POST /api/v1/me/mcp/tokens", s.authed(anyUser, s.createMCPToken))
+	mux.HandleFunc("DELETE /api/v1/me/mcp/grants/{id}", s.authed(anyUser, s.deleteMCPGrant))
+
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeProblem(w, &problem{Status: http.StatusNotFound, Title: "Not found", Detail: "No such API endpoint."})
 	})
 	mux.Handle("/", s.web)
 
-	return s.realClient(s.logAndRecover(securityHeaders(sameOrigin(mux))))
+	return s.realClient(s.logAndRecover(securityHeaders(s.tokenRoutes(sameOrigin(mux)))))
 }
 
 // audit records an event; tenantID "" records a platform event.

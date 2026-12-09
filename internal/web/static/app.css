@@ -978,3 +978,7 @@ input.switch:checked::after { left: 16px; }
 .device .badge { margin-left: 0.4rem; }
 .ok-text { color: var(--ok, #1a7f37); }
 @media (max-width: 760px) { .device { flex-wrap: wrap; } .device .toolbar { width: 100%; } }
+
+/* AI clients (MCP): an example configuration */
+.code-block { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; background: var(--surface-2);
+  padding: 0.6rem 0.8rem; border-radius: 6px; overflow-x: auto; white-space: pre; max-width: 100%; }

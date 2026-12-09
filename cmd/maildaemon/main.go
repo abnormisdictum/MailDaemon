@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata" // time zones for users, even in a minimal container
 
 	"github.com/abnormisdictum/maildaemon/internal/actions"
 	"github.com/abnormisdictum/maildaemon/internal/api"

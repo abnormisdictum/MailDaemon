@@ -146,7 +146,7 @@ class Api(private val store: AppStore) {
      * Posts a request the server answers as a stream of JSON lines, calling
      * onText with the text so far, and returns the final "done" event.
      */
-    suspend fun stream(path: String, body: JsonObject, onText: (String, Boolean) -> Unit): JsonObject =
+    suspend fun stream(path: String, body: JsonObject, onText: (String, Boolean) -> Unit, onStatus: (String) -> Unit = {}): JsonObject =
         withContext(Dispatchers.IO) {
             val withStream = JsonObject(body + ("stream" to JsonPrimitive(true)))
             val req = Request.Builder().url(url(path)).post(withStream.toString().toRequestBody(JSON_TYPE)).build()
@@ -175,6 +175,7 @@ class Api(private val store: AppStore) {
                             onText(text.toString(), false)
                         }
                         "thinking" -> if (text.isEmpty()) onText("", true)
+                        "status" -> onStatus(ev.text)
                         "error" -> throw ApiException(Problem(status = 502, title = ev.title, detail = ev.detail))
                         "done" -> done = obj
                     }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/lib/pq"
 
@@ -468,11 +469,13 @@ const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_addres
 
 // ListOptions selects, filters and sorts messages.
 type ListOptions struct {
-	MailboxID   string // "" for every mailbox
-	Query       string // in subject, sender or text
-	From        string // in the sender's name or address
-	Unread      *bool  // only unread (true) or only read (false) messages
-	Attachments bool   // only messages with attachments
+	MailboxID   string   // "" for every mailbox
+	Query       string   // in subject, sender or text
+	From        string   // in the sender's name or address
+	To          string   // in a recipient's (To or Cc) name or address
+	Words       []string // full-text: every word, as a word prefix (letters and digits only)
+	Unread      *bool    // only unread (true) or only read (false) messages
+	Attachments bool     // only messages with attachments
 	Since       *time.Time
 	Until       *time.Time // exclusive
 	AccountID   string
@@ -483,6 +486,7 @@ type ListOptions struct {
 	Sort        string     // "date" (default), "from", "subject" or "size"
 	Asc         bool
 	After       string // cursor from the previous page: "<sort key>\x00<id>"
+	Offset      int    // skip this many (instead of a cursor)
 	Limit       int
 }
 
@@ -514,6 +518,14 @@ func (o ListOptions) where(userID string) (string, []any) {
 		a := arg(likePattern(o.From))
 		conds = append(conds, "(from_name ILIKE "+a+" OR from_address ILIKE "+a+")")
 	}
+	if o.To != "" {
+		a := arg(likePattern(o.To))
+		conds = append(conds, "EXISTS (SELECT 1 FROM message_addresses ma WHERE ma.message_id = messages.id AND ma.field IN ('to', 'cc')"+
+			" AND (ma.name ILIKE "+a+" OR ma.address ILIKE "+a+"))")
+	}
+	if q := tsPrefixQuery(o.Words, " & "); q != "" {
+		conds = append(conds, "search @@ to_tsquery('simple', "+arg(q)+")")
+	}
 	if o.Unread != nil {
 		conds = append(conds, "seen = "+arg(!*o.Unread))
 	}
@@ -544,6 +556,72 @@ func (o ListOptions) where(userID string) (string, []any) {
 	return strings.Join(conds, " AND "), args
 }
 
+// tsPrefixQuery joins words into a prefix tsquery with op (" & " or " | ").
+// Only letters and digits are kept, so the query cannot be malformed.
+func tsPrefixQuery(words []string, op string) string {
+	var terms []string
+	for _, w := range words {
+		w = strings.Map(func(r rune) rune {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return unicode.ToLower(r)
+			}
+			return -1
+		}, w)
+		if w != "" {
+			terms = append(terms, w+":*")
+		}
+	}
+	return strings.Join(terms, op)
+}
+
+// GroupCount is one group of a CountBy result.
+type GroupCount struct {
+	Key   string `json:"key"`
+	Count int    `json:"count"`
+}
+
+// CountBy counts the messages a filter matches by sender, month (in loc),
+// folder, account or tag: the largest groups first, at most limit.
+func (t *Tx) CountBy(userID string, o ListOptions, by string, loc *time.Location, limit int) ([]GroupCount, error) {
+	where, args := o.where(userID)
+	var key, from string
+	switch by {
+	case "sender":
+		key = "lower(from_address)"
+	case "month":
+		args = append(args, loc.String())
+		key = "to_char(sort_date AT TIME ZONE $" + strconv.Itoa(len(args)) + ", 'YYYY-MM')"
+	case "folder":
+		key = "mailbox_id::text"
+	case "account":
+		key = "account_id::text"
+	case "tag":
+		key, from = "tag", ", unnest(tags) AS tag"
+	default:
+		return nil, fmt.Errorf("cannot count by %q", by)
+	}
+	order := "count(*) DESC, 1"
+	if by == "month" {
+		order = "1 DESC"
+	}
+	args = append(args, limit)
+	rows, err := t.query(`SELECT `+key+` AS k, count(*) FROM messages`+from+` WHERE `+where+
+		` GROUP BY 1 ORDER BY `+order+` LIMIT $`+strconv.Itoa(len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []GroupCount{}
+	for rows.Next() {
+		var g GroupCount
+		if err := rows.Scan(&g.Key, &g.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 // ListMessages lists a user's messages. The second result is the cursor for
 // the next page ("" at the end).
 func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, string, error) {
@@ -569,8 +647,13 @@ func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, strin
 		where += fmt.Sprintf(" AND (%s, id) %s ($%d::%s, $%d::uuid)", key.expr, cmp, n-1, key.typ, n)
 	}
 	args = append(args, o.Limit)
+	tail := ` LIMIT $` + strconv.Itoa(len(args))
+	if o.Offset > 0 && o.After == "" {
+		args = append(args, o.Offset)
+		tail += ` OFFSET $` + strconv.Itoa(len(args))
+	}
 	rows, err := t.query(`SELECT `+summaryCols+`, (`+key.expr+`)::text AS sort_key FROM messages WHERE `+where+
-		` ORDER BY `+key.expr+` `+dir+`, id `+dir+` LIMIT $`+strconv.Itoa(len(args)), args...)
+		` ORDER BY `+key.expr+` `+dir+`, id `+dir+tail, args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -930,20 +1013,16 @@ type AIDoc struct {
 // SearchForAI returns a user's messages that best match the words, most
 // relevant first; with no words, the most recent ones. maxText limits the
 // text returned per message.
-func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int, scope *MailScope) ([]AIDoc, error) {
-	terms := make([]string, len(words))
-	for i, w := range words {
-		terms[i] = w + ":*" // prefix match; words are letters and digits only
-	}
-	args := []any{userID, strings.Join(terms, " | "), limit, maxText}
-	where := ""
-	if c := scope.clause("", func(v any) string { args = append(args, v); return "$" + strconv.Itoa(len(args)) }); c != "" {
-		where = " AND " + c
-	}
-	rows, err := t.query(`SELECT id, subject, from_name, from_address, sort_date, left(text_body, $4)
-		FROM messages WHERE user_id = $1 AND ($2 = '' OR search @@ to_tsquery('simple', $2))`+where+`
-		ORDER BY CASE WHEN $2 = '' THEN 0 ELSE ts_rank_cd(search, to_tsquery('simple', $2)) END DESC, sort_date DESC
-		LIMIT $3`, args...)
+func (t *Tx) SearchForAI(userID string, words []string, limit, maxText int, o ListOptions) ([]AIDoc, error) {
+	where, args := o.where(userID)
+	q := tsPrefixQuery(words, " | ")
+	args = append(args, q, limit, maxText)
+	n := len(args)
+	qa, la, ma := "$"+strconv.Itoa(n-2), "$"+strconv.Itoa(n-1), "$"+strconv.Itoa(n)
+	rows, err := t.query(`SELECT id, subject, from_name, from_address, sort_date, left(text_body, `+ma+`)
+		FROM messages WHERE `+where+` AND (`+qa+` = '' OR search @@ to_tsquery('simple', `+qa+`))
+		ORDER BY CASE WHEN `+qa+` = '' THEN 0 ELSE ts_rank_cd(search, to_tsquery('simple', `+qa+`)) END DESC, sort_date DESC
+		LIMIT `+la, args...)
 	if err != nil {
 		return nil, err
 	}

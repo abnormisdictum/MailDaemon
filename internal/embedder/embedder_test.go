@@ -214,7 +214,7 @@ func TestSemanticSearch(t *testing.T) {
 		t.Helper()
 		var docs []store.AIDoc
 		err := st.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
-			docs, err = tx.SemanticSearch(userID, "minilm", bagOfWords("when must I pay the bill", dims), 3, 500, nil)
+			docs, err = tx.SemanticSearch(userID, "minilm", bagOfWords("when must I pay the bill", dims), 3, 500, store.ListOptions{})
 			return err
 		})
 		if err != nil {

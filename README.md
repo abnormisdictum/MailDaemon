@@ -92,6 +92,12 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 | Mail | `/mail/accounts…`, `/mail/oauth/microsoft/…`, `/mail/mailboxes…`, `/mail/messages…` (incl. `PATCH`, `DELETE ?from=maildaemon\|server`, `/move`, `/html`, `/bulk`), `/mail/tags`, `/mail/rules…`, `/mail/parts/{id}/content\|inline\|view`, `/mail/proxy`, `/mail/send` | The mailbox owner only |
 | Preferences | `GET/PUT /me/prefs` (automatic tagging, what the AI may read) | Signed-in users |
 | Phone notifications | `GET /me/push`, `POST /me/push/devices`, `PUT/DELETE /me/push/devices/{id}`, `POST /me/push/devices/{id}/test` | Signed-in users, for their own phones |
+| AI clients (MCP) | `GET /me/mcp`, `POST /me/mcp/tokens`, `DELETE /me/mcp/grants/{id}`, `GET/POST /oauth/consent` | Signed-in users, for their own mail |
+
+Outside `/api/v1`, for AI clients: `POST /mcp` (the MCP server, with a bearer
+token), `GET /oauth/authorize`, `POST /oauth/register`, `POST /oauth/token`,
+`POST /oauth/revoke` and the metadata under `/.well-known/` (see *AI clients
+(MCP)*).
 
 Security measures:
 
@@ -106,7 +112,8 @@ Security measures:
   rate-limited too. Behind a reverse proxy, list it under *Trusted reverse
   proxies*, or every client has the proxy's address and shares its limit.
 - Authorization: only setup, sign-in (password, second factor, passkey and
-  single sign-on) and sign-out are public. Every other
+  single sign-on) and sign-out are public; the MCP server and its OAuth
+  endpoints outside `/api/v1` use bearer tokens instead. Every other
   route needs a session and, for administration, the right role; mail routes
   run under the user's own row-level security scope. A test reads the route
   table from the source and checks every route without a session, with the
@@ -588,10 +595,9 @@ is fuzz-tested.
 
 MailDaemon uses your own LocalAI server (or any OpenAI-compatible one) for
 these features:
-- **Ask AI:** answers questions about your mail. The most relevant messages
-  are given to the model, and the answer cites them; the citations open the
-  message. Messages are found with semantic search (pgvector, by meaning)
-  combined with PostgreSQL full-text search (by keywords).
+- **Ask AI:** answers questions about your mail, citing the messages it
+  used; the citations open the message. How it finds them is described under
+  *How Ask AI finds messages* below.
 - **Summarize:** bullet points above any message.
 - **Draft with AI:** writes a reply, with an optional instruction such as
   "accept, and suggest Tuesday instead".
@@ -606,6 +612,51 @@ these features:
   default), each new message is given up to three tags and an importance as
   it arrives. Only mail received in the last few days is tagged, never an
   old mailbox being downloaded for the first time.
+
+**How Ask AI finds messages.** The model never reads a whole mailbox.
+MailDaemon searches first and gives it what it found:
+- **Search:** semantic search (pgvector, by meaning) combined with
+  PostgreSQL full-text search (by keywords). Words also match their other
+  forms ("invoices" finds "invoice", "fakturor" finds "faktura").
+- **Filters read from the question:** dates and periods ("yesterday", "last
+  week", "in November", "2025", "the last 30 days"), a sender ("from Anna",
+  "från telia.se") and a recipient ("sent to Bo"), in English or Swedish.
+  These narrow the search instead of being searched as words. The browser or
+  app sends the user's time zone, so "today" means the user's today.
+- **What the model gets:** the 8 best messages in full (2,500 characters of
+  each; 8,000 of the message you have open).
+- **Questions about many messages** ("how many", "list", "summarize", "who
+  sends the most", or any question with a period or sender): also the exact
+  number of matching messages, counted by the database, and the date, sender
+  and subject of the newest 60. So "how many invoices from Telia did I get
+  this year?" gets an exact count even when the model reads only a few
+  messages.
+
+**Ask AI with tools.** With *System settings → AI → Let the assistant search
+mail with tools*, the model can also search the mail itself, through
+function calling. It has four read-only tools:
+- `search_messages`: words, sender, recipient, folder, account, tag, dates,
+  read or starred state, attachments and importance; returns a page of
+  matches with snippets.
+- `count_messages`: exact counts, optionally per sender, month, folder,
+  account or tag.
+- `read_message`: one message's text.
+- `list_folders`: the accounts, folders and tags.
+
+The model starts from the first search's results. It may use up to *Tool
+steps per question* rounds (5 by default) and 60,000 characters of tool
+results before it must answer. The app shows what it is doing ("Counting
+2025-01-01 – 2026-01-01"). This answers questions a fixed handful of
+messages cannot, but takes longer: every round is another request to the
+model.
+
+It needs a model that can call tools in LocalAI, that is, one with a
+tool-calling template, such as Qwen3 or Llama 3.1 and newer. *Models that
+use tools* names them (the default model if empty). Questions to other
+models, or to a model whose server rejects tools, are answered as above,
+without tools. The tools run with the user's own database permissions and
+the user's AI access setting, and cannot change anything. Changes still go
+through proposals the user confirms.
 
 **Limiting what the AI reads.** In *Account → AI* each user chooses *All my
 mail* or *Only the accounts and folders I choose*. Messages outside that
@@ -677,6 +728,69 @@ off response buffering for `/api/v1/ai/` (MailDaemon sends
   rule is repeated after the administrators' system prompts, so they cannot
   weaken it.
 - Requests are rate-limited per user.
+
+## AI clients (MCP)
+
+MailDaemon has an [MCP](https://modelcontextprotocol.io) server at `/mcp`.
+Outside AI clients, such as Claude, Claude Code or Home Assistant, can use it
+to search, count and read a user's mail with the same four read-only tools as
+*Ask AI with tools*. They cannot change, delete or send anything. The mail
+is then processed by that client's AI service, not by your own AI server, so
+this is a separate decision from AI:
+- **Platform:** *System settings → AI clients (MCP) → Allow AI clients (MCP)*.
+  On by default; it turns the server off for every organization.
+- **Organization:** *Settings → Let members connect AI clients (MCP)*. Off
+  by default.
+- **User:** each user's *Account → AI* choice of accounts and folders
+  applies to AI clients too.
+
+**Connecting a client.** *Account → AI clients (MCP)* shows the server
+address, such as `https://mail.example.com/mcp`.
+- **Clients with OAuth** (such as Claude, claude.ai connectors and Claude
+  Code): give them only the address. The client registers itself and opens a
+  MailDaemon page in the browser. You sign in as usual (with two-factor
+  sign-in or single sign-on) and allow it; the page shows where the client
+  will be sent. The client then gets an access token for one hour and a
+  refresh token for 30 days, renewed while it is used.
+- **Other clients:** create an access token on the same page (valid 30, 90
+  or 365 days) and configure it as `Authorization: Bearer <token>`. For
+  example, in a JSON configuration:
+
+  ```json
+  {"mcpServers": {"maildaemon": {"type": "http", "url": "https://mail.example.com/mcp",
+    "headers": {"Authorization": "Bearer mdp_…"}}}}
+  ```
+
+The same page lists the connected clients and tokens, when each was last
+used and from where, and disconnects them.
+
+**How it works:**
+- **Transport:** Streamable HTTP. Each JSON-RPC request gets a JSON answer;
+  the server keeps no sessions and offers no event stream. Protocol versions
+  2025-03-26 to 2025-11-25 are accepted.
+- **OAuth:** follows the MCP authorization specification:
+  - protected resource metadata (RFC 9728) and authorization server metadata
+    (RFC 8414);
+  - dynamic client registration (RFC 7591) for public clients;
+  - authorization code with PKCE (S256 only) and resource indicators;
+  - refresh tokens that change at every use, and token revocation (RFC 7009).
+- **Client registrations** are not stored. The client id is the client's
+  name and redirect addresses, encrypted with the server's key. Redirect
+  addresses must be https, `http://localhost`, or an app's own scheme.
+- **Tokens** are stored as hashes only. Using an old refresh token again (a
+  sign that it was stolen) revokes the authorization.
+- **Each request** runs as the token's user, in their row-level security
+  scope, and is rate-limited per token (300 requests per 5 minutes).
+  Turning MCP off for the organization, disabling the user, or
+  disconnecting the client takes effect at once.
+- **Cross-origin requests:** `/mcp` and the OAuth endpoints accept them,
+  since they use bearer tokens and never cookies.
+- **Activity log:** creating tokens and allowing or revoking clients are
+  recorded.
+
+Behind a reverse proxy, set *System settings → General → Public address*, so that the OAuth
+metadata gives clients the right addresses, and pass `/mcp`, `/oauth/` and
+`/.well-known/` through to MailDaemon.
 
 ## Bootstrap settings
 
