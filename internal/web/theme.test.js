@@ -21,6 +21,9 @@ for (const [name, tone] of t.accents) {
     }
     const on = t.contrast(v["--on-accent"], v["--accent-fill"]);
     if (on < 4.5) failures.push(`${where}: button text on ${v["--accent-fill"]} is ${on.toFixed(2)}:1`);
+    const onHover = t.contrast(v["--on-accent"], v["--accent-hover"]);
+    if (onHover < 4.5) failures.push(`${where}: button text on hover ${v["--accent-hover"]} is ${onHover.toFixed(2)}:1`);
+    if (v["--accent-hover"] === v["--accent-fill"]) failures.push(`${where}: hover looks like rest`);
     const edge = t.contrast(v["--accent"], t.surfaces[dark ? "dark" : "light"][0]);
     if (edge < 3) failures.push(`${where}: outline is ${edge.toFixed(2)}:1`);
     for (const k of ["--accent", "--accent-fill", "--accent-hover", "--accent-soft", "--on-accent"]) {

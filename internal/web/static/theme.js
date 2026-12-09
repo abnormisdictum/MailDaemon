@@ -85,7 +85,9 @@
     if (contrast(on, fill) < 4.5) {
       fill = toward(fill, on === "#ffffff" ? "#000000" : "#ffffff", function (c) { return contrast(on, c) >= 4.5; });
     }
-    var hover = dark ? mix(fill, "#ffffff", 0.16) : mix(fill, "#000000", 0.14);
+    // Hover moves away from the text colour, so the text reads better on it,
+    // never worse: darker under white text, lighter under dark text.
+    var hover = mix(fill, on === "#ffffff" ? "#000000" : "#ffffff", 0.14);
     var f = rgb(fill);
     return {
       "--accent": text,

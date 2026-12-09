@@ -83,11 +83,12 @@ and dark themes. It talks only to the REST API under `/api/v1`:
 
 **Appearance.** Under Account settings → Appearance each person picks the
 theme (light, dark or the system's, which follows the device live) and one of
-twenty accent colours, the same twenty as in the Android app. The choice is
+twenty accent colours, the same twenty names and tones as in the Android app (except
+Blue, which is MailDaemon's own blue on the web). The choice is
 kept in the browser (`theme` and `accent` in local storage) and applied before
 the page paints, so there is no flash. Every tone is adjusted per theme so
-that links and outlines in the accent colour, and the text on buttons, meet
-the 4.5:1 contrast of WCAG AA: a pale amber stays amber on buttons, with dark
+that links and outlines in the accent colour, and the text on buttons (also
+when hovered), meet the 4.5:1 contrast of WCAG AA: a pale amber stays amber on buttons, with dark
 text, and becomes a dark amber for links on white. `internal/web/theme.test.js`
 checks all twenty tones in both themes; `go test ./internal/web` runs it when
 Node.js is installed.
