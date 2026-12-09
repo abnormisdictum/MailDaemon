@@ -23,9 +23,15 @@ type PushDevice struct {
 	LastSentAt    *time.Time `json:"last_sent_at"`
 	LastError     string     `json:"last_error"`
 	Failures      int        `json:"failures"`
+	// TopicStatus says whether MailDaemon created the phone's topic on the
+	// gateway: "reserved", "open" (no credentials; the gateway must accept
+	// anyone's messages), "unsupported" (not ntfy) or "failed".
+	TopicStatus string `json:"topic_status"`
+	TopicNote   string `json:"topic_note"`
 }
 
-const pushCols = `id, tenant_id, user_id, name, endpoint, p256dh, auth, only_important, created_at, updated_at, last_sent_at, last_error, failures`
+const pushCols = `id, tenant_id, user_id, name, endpoint, p256dh, auth, only_important, created_at, updated_at, last_sent_at, last_error, failures,
+	topic_status, topic_note`
 
 func scanPushDevices(rows *sql.Rows, err error) ([]PushDevice, error) {
 	if err != nil {
@@ -37,7 +43,7 @@ func scanPushDevices(rows *sql.Rows, err error) ([]PushDevice, error) {
 		var d PushDevice
 		var sent sql.NullTime
 		if err := rows.Scan(&d.ID, &d.TenantID, &d.UserID, &d.Name, &d.Endpoint, &d.P256dh, &d.Auth, &d.OnlyImportant,
-			&d.CreatedAt, &d.UpdatedAt, &sent, &d.LastError, &d.Failures); err != nil {
+			&d.CreatedAt, &d.UpdatedAt, &sent, &d.LastError, &d.Failures, &d.TopicStatus, &d.TopicNote); err != nil {
 			return nil, err
 		}
 		if sent.Valid {
@@ -81,6 +87,15 @@ func (t *Tx) SavePushDevice(d *PushDevice) error {
 			only_important = EXCLUDED.only_important, updated_at = now(), failures = 0, last_error = ''
 		RETURNING id, created_at, updated_at`,
 		d.ID, d.TenantID, d.UserID, d.Name, d.Endpoint, d.P256dh, d.Auth, d.OnlyImportant).Scan(&d.ID, &d.CreatedAt, &d.UpdatedAt))
+}
+
+// SetPushTopic records whether the phone's topic was created on the gateway.
+func (t *Tx) SetPushTopic(id, status, note string) error {
+	if len(note) > 500 {
+		note = note[:500]
+	}
+	_, err := t.exec(`UPDATE push_devices SET topic_status = $2, topic_note = $3 WHERE id = $1`, id, status, note)
+	return err
 }
 
 // DeletePushDevice removes a phone.

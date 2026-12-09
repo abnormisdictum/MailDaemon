@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +50,7 @@ type MailAccount struct {
 	SaveSentToServer    bool       `json:"save_sent_to_server"`
 	PendingChanges      int        `json:"pending_changes"`       // queued changes not yet applied on the server
 	PendingChangesError string     `json:"pending_changes_error"` // the latest failure, if any
+	ChangesDueSoon      bool       `json:"changes_due_soon"`      // a queued change will be tried within a minute
 }
 
 // NewID returns a random UUID (version 4).
@@ -66,7 +68,8 @@ const accountCols = `a.id, a.tenant_id, a.user_id, a.name, a.sender_name, a.emai
 	a.last_sync_error, a.created_at, a.auth_method, a.oauth_refresh_token, a.oauth_access_token, a.oauth_expires_at,
 	a.save_sent_to_server,
 	(SELECT count(*) FROM mail_ops o WHERE o.account_id = a.id),
-	coalesce((SELECT o.last_error FROM mail_ops o WHERE o.account_id = a.id AND o.last_error <> '' ORDER BY o.id DESC LIMIT 1), '')`
+	coalesce((SELECT o.last_error FROM mail_ops o WHERE o.account_id = a.id AND o.last_error <> '' ORDER BY o.id DESC LIMIT 1), ''),
+	EXISTS (SELECT 1 FROM mail_ops o WHERE o.account_id = a.id AND o.next_attempt_at <= now() + interval '1 minute')`
 
 func scanAccount(row interface{ Scan(...any) error }) (*MailAccount, error) {
 	var a MailAccount
@@ -74,7 +77,7 @@ func scanAccount(row interface{ Scan(...any) error }) (*MailAccount, error) {
 		&a.InPort, &a.InSecurity, &a.InUsername, &a.InPassword, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
 		&a.SMTPUsername, &a.SMTPPassword, &a.SyncEnabled, &a.SyncIntervalMinutes, &a.SyncRequested,
 		&a.LastSyncAt, &a.LastSyncOKAt, &a.LastSyncError, &a.CreatedAt, &a.AuthMethod, &a.OAuthRefreshToken,
-		&a.OAuthAccessToken, &a.OAuthExpiresAt, &a.SaveSentToServer, &a.PendingChanges, &a.PendingChangesError)
+		&a.OAuthAccessToken, &a.OAuthExpiresAt, &a.SaveSentToServer, &a.PendingChanges, &a.PendingChangesError, &a.ChangesDueSoon)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -977,13 +980,44 @@ func (t *Tx) OpDone(id int64) error {
 	return err
 }
 
-// OpFailed records a failure and schedules a retry with exponential backoff
-// (1 minute doubling up to 6 hours).
+// FastRetries is how many times a failed change is retried quickly, every
+// FastRetryDelay, before it waits longer.
+const (
+	FastRetries    = 5
+	FastRetryDelay = 3 * time.Second
+)
+
+// OpFailed records a failure and schedules a retry: FastRetries times after
+// FastRetryDelay, then with exponential backoff (1 minute doubling up to 6
+// hours).
 func (t *Tx) OpFailed(id int64, msg string) error {
 	_, err := t.exec(`UPDATE mail_ops SET attempts = attempts + 1, last_error = $2,
-		next_attempt_at = now() + least(interval '6 hours', interval '1 minute' * power(2, least(attempts, 12)))
-		WHERE id = $1`, id, msg)
+		next_attempt_at = now() + CASE WHEN attempts < $3 THEN make_interval(secs => $4)
+			ELSE least(interval '6 hours', interval '1 minute' * power(2, least(attempts - $3, 12))) END
+		WHERE id = $1`, id, msg, FastRetries, FastRetryDelay.Seconds())
 	return err
+}
+
+// FailDueOps records a failure for every due change of an account, when the
+// server could not be reached to try them.
+func (t *Tx) FailDueOps(accountID, msg string) error {
+	_, err := t.exec(`UPDATE mail_ops SET attempts = attempts + 1, last_error = $2,
+		next_attempt_at = now() + CASE WHEN attempts < $3 THEN make_interval(secs => $4)
+			ELSE least(interval '6 hours', interval '1 minute' * power(2, least(attempts - $3, 12))) END
+		WHERE account_id = $1 AND next_attempt_at <= now()`, accountID, msg, FastRetries, FastRetryDelay.Seconds())
+	return err
+}
+
+// NextOpAt returns when an account's next queued change is due, if any.
+func (t *Tx) NextOpAt(accountID string) (*time.Time, error) {
+	var at sql.NullTime
+	if err := t.queryRow(`SELECT min(next_attempt_at) FROM mail_ops WHERE account_id = $1`, accountID).Scan(&at); err != nil {
+		return nil, err
+	}
+	if !at.Valid {
+		return nil, nil
+	}
+	return &at.Time, nil
 }
 
 // DiscardOps drops every pending change of an account.
@@ -992,9 +1026,10 @@ func (t *Tx) DiscardOps(accountID string) error {
 	return err
 }
 
-// RetryOps makes every pending change of an account due now.
+// RetryOps makes every pending change of an account due now, with its
+// quick retries again.
 func (t *Tx) RetryOps(accountID string) error {
-	_, err := t.exec(`UPDATE mail_ops SET next_attempt_at = now() WHERE account_id = $1`, accountID)
+	_, err := t.exec(`UPDATE mail_ops SET next_attempt_at = now(), attempts = 0 WHERE account_id = $1`, accountID)
 	return err
 }
 

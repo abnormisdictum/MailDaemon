@@ -11,8 +11,9 @@ import (
 
 // Changes made in MailDaemon (read state, delete, move, upload of sent mail)
 // are queued in mail_ops and applied here at the start of each sync, in the
-// order they were made. A failed change is retried with backoff; the
-// account shows the error until it succeeds or the user discards it.
+// order they were made. A failed change is retried 5 times every 3 seconds,
+// then with backoff; the account shows the error until it succeeds or the
+// user discards it.
 
 var errPositionUnknown = errors.New("the message's position on the server is not known yet; it will be retried after the next sync")
 

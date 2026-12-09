@@ -309,12 +309,36 @@ With ntfy:
      - "*:up*:write-only"
    ```
 
+   Or let MailDaemon create each phone's topic. Create an ntfy user for
+   MailDaemon that may reserve topics (an admin, or a user whose tier
+   allows reservations), create an access token for it (`ntfy token add
+   <user>`), and enter it under *Push notifications → ntfy access token*.
+   When a phone registers, MailDaemon reserves its topic for that user, with
+   read access for everyone (so the phone can subscribe) and write access
+   for MailDaemon only. It then publishes with the token, passed in ntfy's
+   `auth` parameter so the Web Push signature stays in the Authorization
+   header. Removing the phone releases the topic.
+
+   Each phone's entry tells whether MailDaemon created its topic. If it
+   could not, the entry says why: no token, the gateway is not ntfy, or ntfy
+   refused (for example, the user may not reserve topics).
 2. Install the ntfy app on the phone and point it at the same server
-   (*Settings → Default server*).
-3. In MailDaemon on the phone, *Settings → New mail notifications*. The app
-   asks Android for permission to notify, ntfy registers an endpoint, and
-   the app registers it with MailDaemon. *Send a test notification* checks
-   the whole path.
+   (*Settings → Default server*). A UnifiedPush distributor chooses its
+   server and topic itself; another app cannot set them.
+3. Sign in to the MailDaemon app. It sets notifications up by itself:
+   - it asks Android for permission to notify;
+   - it finds the distributor (or asks which one, if several are installed);
+   - it registers with the distributor and checks that the distributor uses
+     one of the organization's gateways;
+   - it registers the phone with MailDaemon, which creates the topic when it
+     can.
+
+   If a step needs you, the app says so once, and *Settings → Notifications*
+   lists every step with what to do: install ntfy, allow notifications,
+   choose a distributor, or set the distributor's server (with the address
+   to copy and a button that opens the distributor). *Retry registration*
+   redoes the whole registration, for example after changing ntfy's server.
+   *Send a test notification* checks the whole path.
 
 A gateway on your own network (a private address, or plain `http://`) also
 needs *System settings → Push notifications → Allow push gateways on
@@ -542,10 +566,13 @@ server. These actions do:
 - **Sent copies:** optionally uploaded to the server's Sent folder (IMAP
   `APPEND`), set per account.
 
-These changes are queued (`mail_ops`), applied in order at the next sync
-(which starts right away), and retried with backoff when the server is
-unavailable. The account shows pending changes and errors, with *Retry now*
-and *Discard*.
+These changes are queued (`mail_ops`) and applied in order at the next
+sync, which starts right away; a change made while the account is syncing
+gets its own run as soon as that sync ends. A change that fails, or cannot
+be tried because the server is unreachable, is retried by itself 5 times,
+every 3 seconds, then with backoff (1 minute, doubling up to 6 hours). The
+account shows pending changes and errors. *Retry now* tries at once and
+starts the quick retries again; *Discard* drops the changes.
 
 **Microsoft 365 / Outlook.com** use Microsoft sign-in (OAuth 2.0 device
 code flow, SASL XOAUTH2), because Microsoft no longer accepts passwords for

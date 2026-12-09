@@ -70,6 +70,7 @@ fun SettingsScreen(m: AppModel) {
     var choosing by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var allowed by remember { mutableStateOf(Notifications.allowed(context)) }
+    LaunchedEffect(push) { allowed = Notifications.allowed(context) }
 
     LaunchedEffect(Unit) {
         try {
@@ -151,12 +152,17 @@ fun SettingsScreen(m: AppModel) {
                             }
                         }
                     }
-                    if (push.status.isNotBlank()) Text(push.status, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 4.dp))
-                    if (push.wanted && !allowed) {
-                        Text("Notifications are turned off for MailDaemon in Android's settings.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = {
-                            context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-                        }) { Text("Open notification settings") }
+                    if (push.wanted || push.problem.isNotBlank()) {
+                        PushChecks(
+                            p = push,
+                            allowed = allowed,
+                            distributors = m.push.distributors(),
+                            topics = s.topics,
+                            onChoose = { choosing = true },
+                            onRetry = { activity -> scope.launch { m.push.retry(activity) } },
+                            onOpenDistributor = { activity -> m.push.openDistributor(activity) },
+                            onNotice = { m.notice = it },
+                        )
                     }
                     if (push.registered) {
                         Button(enabled = !testing, onClick = {

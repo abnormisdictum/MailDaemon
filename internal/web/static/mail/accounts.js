@@ -71,7 +71,9 @@ export function accountEditor(ctx) {
         h("p", { class: "muted small mb" }, "Downloading never changes anything on the server. Marking as read or unread, moving, and deleting with “and the server” are applied there."),
         a?.pending_changes ? h("div", { class: "banner" },
           h("p", null, `${a.pending_changes} change(s) are waiting to be applied on the server.` +
-            (a.pending_changes_error ? ` Last error: ${a.pending_changes_error}` : "")),
+            (a.pending_changes_error ? ` Last error: ${a.pending_changes_error}` : "") +
+            (a.changes_due_soon ? " MailDaemon is retrying by itself (5 times, every 3 seconds)."
+              : " MailDaemon retries by itself, less and less often; Retry now tries at once.")),
           h("div", { class: "toolbar mt" },
             h("button", { type: "button", class: "small", onclick: async () => {
               await api("POST", `/mail/accounts/${a.id}/changes?action=retry`); toast("Retrying now."); close(); await ctx.reload(); ctx.poll(5000);

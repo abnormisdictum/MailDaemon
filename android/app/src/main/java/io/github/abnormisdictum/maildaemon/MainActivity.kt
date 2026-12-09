@@ -55,6 +55,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Back from installing a distributor or allowing notifications: try again.
+        model.resumed()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handle(intent)
@@ -99,6 +105,14 @@ private fun Root(m: AppModel) {
 @Composable
 private fun Main(m: AppModel) {
     val mail = m.mail ?: return Loading()
+    val permission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { m.notifyPermissionAnswered() }
+    LaunchedEffect(m.askNotifyPermission) {
+        if (m.askNotifyPermission && android.os.Build.VERSION.SDK_INT >= 33) {
+            permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     BackHandler(enabled = m.stack.size > 1) { m.back() }
     // Keeps each screen's saved state (such as the list's scroll position)
     // while other screens are shown on top of it.

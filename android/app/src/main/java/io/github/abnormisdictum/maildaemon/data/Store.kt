@@ -62,6 +62,39 @@ class AppStore(context: Context) {
         get() = prefs.getString("push_endpoint", "") ?: ""
         set(v) = prefs.edit().putString("push_endpoint", v).apply()
 
+    /** The user turned notifications off: do not set them up by itself. */
+    var pushOffByUser: Boolean
+        get() = prefs.getBoolean("push_off_by_user", false)
+        set(v) = prefs.edit().putBoolean("push_off_by_user", v).apply()
+
+    /** The notification permission was asked for once already. */
+    var pushAskedPermission: Boolean
+        get() = prefs.getBoolean("push_asked_permission", false)
+        set(v) = prefs.edit().putBoolean("push_asked_permission", v).apply()
+
+    /** The organization's gateways, comma-separated, as the server last gave them. */
+    var pushGateways: String
+        get() = prefs.getString("push_gateways", "") ?: ""
+        set(v) = prefs.edit().putString("push_gateways", v).apply()
+
+    /** What the server said about this phone's topic on the gateway. */
+    var pushTopicStatus: String
+        get() = prefs.getString("push_topic_status", "") ?: ""
+        set(v) = prefs.edit().putString("push_topic_status", v).apply()
+
+    var pushTopicNote: String
+        get() = prefs.getString("push_topic_note", "") ?: ""
+        set(v) = prefs.edit().putString("push_topic_note", v).apply()
+
+    /** A problem with notifications that needs the user, and what fixes it. */
+    var pushProblem: String
+        get() = prefs.getString("push_problem", "") ?: ""
+        set(v) = prefs.edit().putString("push_problem", v).apply()
+
+    var pushFix: String
+        get() = prefs.getString("push_fix", "") ?: ""
+        set(v) = prefs.edit().putString("push_fix", v).apply()
+
     /** The secret of a single sign-on in progress (see Api.ssoStart). */
     var ssoVerifier: String
         get() = prefs.getString("sso_verifier", "") ?: ""

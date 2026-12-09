@@ -77,6 +77,8 @@ export async function mailView(main) {
       st.view.mailbox = ""; // the folder was deleted
     }
     side.draw();
+    // Changes being applied on the server: show their progress soon.
+    if (st.accounts.some((a) => a.pending_changes && a.changes_due_soon)) ctx.poll(3000);
   }
 
   // reload refreshes folders and the list, keeping the scroll position.
@@ -95,7 +97,8 @@ export async function mailView(main) {
         await loadSidebar();
         if (JSON.stringify(st.mailboxes.map((m) => [m.id, m.total, m.unseen])) !== before) await list.load(true);
       } catch { /* try again next time */ }
-      ctx.poll(st.accounts.some((a) => a.sync_requested) ? 5000 : 30000);
+      ctx.poll(st.accounts.some((a) => a.pending_changes && a.changes_due_soon) ? 3000
+        : st.accounts.some((a) => a.sync_requested) ? 5000 : 30000);
     }, delay);
   };
 

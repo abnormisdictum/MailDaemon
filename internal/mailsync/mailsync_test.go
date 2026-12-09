@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/mailparse"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
@@ -585,3 +586,80 @@ func TestWriteBack(t *testing.T) {
 		t.Fatal("a message deleted in MailDaemon was downloaded again after a UIDVALIDITY reset")
 	}
 }
+
+// TestQuickRetries checks that changes that cannot reach the server are
+// retried by themselves, 5 times every 3 seconds, then with backoff.
+func TestQuickRetries(t *testing.T) {
+	st, sdb := testStore(t)
+	sealer, _ := seal.New(make([]byte, 32))
+	w := New(slog.New(slog.NewTextHandler(io.Discard, nil)), st, &settings.Service{Sealer: sealer})
+	w.allowLoopback = true
+	// A port nobody listens on.
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	acct := setupAccount(t, st, sealer, port)
+	if err := st.Tx(context.Background(), store.UserScope(acct.TenantID, acct.UserID), func(tx *store.Tx) error {
+		return tx.QueueOp(store.MailOp{TenantID: acct.TenantID, UserID: acct.UserID, AccountID: acct.ID, Kind: "delete", Mailbox: "INBOX", RemoteUID: ptr(int64(7))})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := func() (attempts int, wait time.Duration, lastErr string) {
+		t.Helper()
+		var secs float64
+		sdb.QueryRow(`SELECT attempts, extract(epoch FROM next_attempt_at - now()), last_error FROM mail_ops`).Scan(&attempts, &secs, &lastErr)
+		return attempts, time.Duration(secs * float64(time.Second)), lastErr
+	}
+
+	// The worker tries on its own and again 3 seconds later, without a kick.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		if n, _, _ := state(); n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the change was not retried by itself")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	n, wait, lastErr := state()
+	if n > 5 || wait > 4*time.Second || !strings.Contains(lastErr, "IMAP") {
+		t.Fatalf("after %d attempts: next in %v (%s)", n, wait, lastErr)
+	}
+
+	// After 5 quick retries (6 failures), it waits a minute, then longer.
+	sync := func() {
+		sdb.Exec(`UPDATE mail_ops SET next_attempt_at = now()`)
+		var a *store.MailAccount
+		st.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) (err error) { a, err = tx.MailAccountByID(acct.ID); return err })
+		w.syncAccount(context.Background(), *a)
+	}
+	for n < store.FastRetries {
+		sync()
+		n, wait, _ = state()
+		if n <= store.FastRetries && wait > 4*time.Second {
+			t.Fatalf("attempt %d: next in %v, want 3 s", n, wait)
+		}
+	}
+	sync()
+	if n, wait, _ = state(); n != store.FastRetries+1 || wait < 50*time.Second || wait > 70*time.Second {
+		t.Fatalf("after the quick retries: attempt %d, next in %v", n, wait)
+	}
+	sync()
+	if n, wait, _ = state(); wait < 110*time.Second || wait > 130*time.Second {
+		t.Fatalf("backoff: attempt %d, next in %v", n, wait)
+	}
+
+	// Retry now starts the quick retries again.
+	st.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) error { return tx.RetryOps(acct.ID) })
+	if n, wait, _ = state(); n != 0 || wait > time.Second {
+		t.Fatalf("retry now: attempt %d, next in %v", n, wait)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

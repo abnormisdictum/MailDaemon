@@ -115,6 +115,9 @@ type Config struct {
 	Gateways []*url.URL
 	Policy   netpolicy.Policy
 	Subject  string // the VAPID contact: the instance's public address
+	// NtfyToken is an ntfy user's access token: with it, phones' topics are
+	// reserved on the gateway and published to with it (see ntfy.go).
+	NtfyToken string
 }
 
 // Config reads the settings; it needs system scope.
@@ -133,6 +136,9 @@ func (n *Notifier) Config(tx *store.Tx, tenantID string) (Config, error) {
 		return c, err
 	}
 	c.Policy.AllowLoopback = n.AllowLoopback
+	if c.NtfyToken, err = n.Settings.Secret(tx, settings.Tenant, tenantID, "push.ntfy_token"); err != nil {
+		return c, err
+	}
 	c.Subject, err = n.Settings.Str(tx, settings.Platform, "", "instance.public_url")
 	return c, err
 }
@@ -264,6 +270,9 @@ func (n *Notifier) deliver(ctx context.Context, cfg Config, d store.PushDevice, 
 	_ = n.Store.Tx(context.WithoutCancel(ctx), store.SystemScope(), func(tx *store.Tx) error {
 		if errors.Is(err, ErrGone) {
 			n.Log.Info("push endpoint gone; phone removed", "device", d.ID, "user", d.UserID)
+			if d.TopicStatus == TopicReserved {
+				cfg.Unprovision(context.WithoutCancel(ctx), d.Endpoint)
+			}
 			return tx.DeletePushDevice(d.ID)
 		}
 		return tx.PushResult(d.ID, problem)
@@ -292,7 +301,7 @@ func (n *Notifier) send(ctx context.Context, cfg Config, d store.PushDevice, pay
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.Endpoint, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.withToken(d.Endpoint, d.TopicStatus), strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}

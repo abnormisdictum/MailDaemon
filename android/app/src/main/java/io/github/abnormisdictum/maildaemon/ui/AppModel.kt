@@ -139,7 +139,43 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         phase = Phase.Main
         pendingMessage?.let { openMessage(it) }
         pendingMessage = null
-        app.scope.launch { push.sync() }
+        setUpPush()
+    }
+
+    /** Android's permission to notify is needed before notifications can be set up. */
+    var askNotifyPermission by mutableStateOf(false)
+        private set
+
+    /**
+     * Sets phone notifications up by itself (see Push.auto), and tells the
+     * user once when something needs them.
+     */
+    fun setUpPush() {
+        app.scope.launch {
+            val before = push.state.value.problem
+            if (push.auto()) {
+                askNotifyPermission = true
+                return@launch
+            }
+            val now = push.state.value.problem
+            if (now.isNotBlank() && now != before) notice = "Phone notifications need attention: see Settings."
+        }
+    }
+
+    /** The app came to the front again. */
+    fun resumed() {
+        val fix = push.state.value.fix
+        if (phase == Phase.Main && (fix == io.github.abnormisdictum.maildaemon.push.Push.Fix.AllowNotifications ||
+                fix == io.github.abnormisdictum.maildaemon.push.Push.Fix.InstallDistributor)
+        ) {
+            setUpPush()
+        }
+    }
+
+    fun notifyPermissionAnswered() {
+        askNotifyPermission = false
+        push.permissionAsked()
+        setUpPush()
     }
 
     fun setServer(input: String, allowHttp: Boolean) {

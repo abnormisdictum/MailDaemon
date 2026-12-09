@@ -14,6 +14,10 @@ export function sidebar(ctx) {
   const collapsedFolders = new Set(loadPref(COLLAPSED_FOLDERS, []));
 
   function syncStatus(a) {
+    if (a.pending_changes && a.changes_due_soon) {
+      return h("span", { class: "muted small", title: a.pending_changes_error || "" },
+        a.pending_changes_error ? `Retrying ${a.pending_changes} change(s) on the server…` : `Applying ${a.pending_changes} change(s) on the server…`);
+    }
     if (a.pending_changes_error) {
       return h("span", { class: "small bad-text", title: a.pending_changes_error },
         `${a.pending_changes} change(s) not applied on the server: ${a.pending_changes_error}`);

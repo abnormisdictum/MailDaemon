@@ -504,6 +504,7 @@ function pushCard() {
         h("div", { class: "grow" },
           h("div", { class: "cell-main" }, d.name, d.only_important ? badge("Important mail only") : null),
           h("div", { class: "cell-sub" }, [`Through ${gateway}`, d.last_sent_at ? `last notified ${fmtAgo(d.last_sent_at)}` : "not notified yet"].join(" · ")),
+          d.topic_note ? h("div", { class: "small " + (d.topic_status === "failed" ? "bad-text" : "muted") }, d.topic_note) : null,
           d.last_error ? h("div", { class: "small bad-text" }, d.last_error) : null,
           result),
         h("div", { class: "toolbar" }, test, remove));

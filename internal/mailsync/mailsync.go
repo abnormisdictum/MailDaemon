@@ -128,6 +128,15 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 	status := ""
 	if err != nil {
 		status = err.Error()
+		if !stats.opsTried && ctx.Err() == nil {
+			// The changes could not even be tried: count it as a failed
+			// attempt, so they are retried on the same schedule.
+			if err := w.store.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) error {
+				return tx.FailDueOps(a.ID, status)
+			}); err != nil {
+				w.log.Warn("cannot record failed changes", "account", a.ID, "err", err)
+			}
+		}
 	}
 	if stats.skipped > 0 {
 		status = strings.TrimSpace(fmt.Sprintf("%s Skipped %d message(s) larger than the download limit.", status, stats.skipped))
@@ -149,11 +158,29 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 	if stats.stored > 0 && w.OnNewMail != nil {
 		w.OnNewMail()
 	}
+	w.followUp(a.ID)
 	w.log.Info("mail sync finished", "account", a.ID, "protocol", a.InProtocol, "new", stats.stored,
 		"skipped", stats.skipped, "seconds", int(time.Since(start).Seconds()), "error", status)
 }
 
+// followUp makes sure the account runs again when its next queued change is
+// due soon: changes made while it ran, and quick retries of failed ones,
+// which the 30-second schedule would otherwise delay.
+func (w *Worker) followUp(accountID string) {
+	var at *time.Time
+	if err := w.store.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) (err error) {
+		at, err = tx.NextOpAt(accountID)
+		return err
+	}); err != nil || at == nil {
+		return
+	}
+	if d := time.Until(*at); d < 30*time.Second {
+		time.AfterFunc(max(d, 0)+100*time.Millisecond, w.Kick)
+	}
+}
+
 type stats struct {
+	opsTried        bool // the queued changes were tried (the connection worked)
 	stored, skipped int
 	ids             []string // stored messages
 }
@@ -324,6 +351,7 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	if err := w.applyIMAPOps(ctx, a, c); err != nil {
 		return st, fmt.Errorf("IMAP: applying your changes: %w", err)
 	}
+	st.opsTried = true
 	boxes, err := c.List()
 	if err != nil {
 		return st, fmt.Errorf("IMAP: cannot list folders: %w", err)
@@ -512,6 +540,7 @@ func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient
 	if err := w.applyPOP3Ops(ctx, a, c, list); err != nil {
 		return st, fmt.Errorf("POP3: applying your changes: %w", err)
 	}
+	st.opsTried = true
 	for _, m := range list {
 		if ctx.Err() != nil {
 			return st, ctx.Err()

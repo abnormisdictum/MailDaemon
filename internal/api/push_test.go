@@ -31,11 +31,40 @@ type fakeGateway struct {
 	got  chan *http.Request
 	body map[*http.Request][]byte
 	gone map[string]bool
+	// As an ntfy server: its API answers, the accepted token and the
+	// reservations made (topic -> everyone's permission).
+	ntfy     bool
+	token    string
+	reserved map[string]string
 }
 
 func newGateway(t *testing.T) *fakeGateway {
-	g := &fakeGateway{got: make(chan *http.Request, 20), body: map[*http.Request][]byte{}, gone: map[string]bool{}}
+	g := &fakeGateway{got: make(chan *http.Request, 20), body: map[*http.Request][]byte{}, gone: map[string]bool{}, reserved: map[string]string{}}
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			switch {
+			case !g.ntfy:
+				http.NotFound(w, r)
+			case r.URL.Path == "/v1/health":
+				w.Write([]byte(`{"healthy":true}`))
+			case r.Header.Get("Authorization") != "Bearer "+g.token:
+				w.WriteHeader(401)
+				w.Write([]byte(`{"code":40101,"http":401,"error":"unauthorized"}`))
+			case r.Method == "POST" && r.URL.Path == "/v1/account/reservation":
+				var req struct{ Topic, Everyone string }
+				json.NewDecoder(r.Body).Decode(&req)
+				g.reserved[req.Topic] = req.Everyone
+				w.Write([]byte(`{"success":true}`))
+			case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/account/reservation/"):
+				delete(g.reserved, strings.TrimPrefix(r.URL.Path, "/v1/account/reservation/"))
+				w.Write([]byte(`{"success":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		g.mu.Lock()
 		gone := g.gone[r.URL.Path]
@@ -273,5 +302,82 @@ func TestAppSingleSignOn(t *testing.T) {
 	idp.User = oidctest.User{Subject: "sub-b", Email: "a@org.test", EmailVerified: &yes}
 	if _, errCode := signIn(newC(), challenge); errCode != "no_account" {
 		t.Fatalf("error to the app: %q", errCode)
+	}
+}
+
+func TestPushTopics(t *testing.T) {
+	o := setupOrgMail(t)
+	lastServer.push.AllowLoopback = true
+	o.platform.expect(200, "PUT", "/platform/settings", map[string]any{"push.allow_private": true}, nil)
+	gw := newGateway(t)
+	me := o.user
+	me.expect(200, "PUT", "/admin/settings", map[string]any{"push.enabled": true, "push.gateways": gw.URL}, nil)
+	ph := newPhone()
+	var st struct{ Topics string }
+	me.expect(200, "GET", "/me/push", nil, &st)
+	if st.Topics != "manual" {
+		t.Fatalf("topics without a token: %q", st.Topics)
+	}
+
+	// Not an ntfy server: MailDaemon says it cannot create topics.
+	var d store.PushDevice
+	me.expect(201, "POST", "/me/push/devices", ph.register(gw.URL+"/upPlain1?up=1"), &d)
+	if d.TopicStatus != push.TopicUnsupported || !strings.Contains(d.TopicNote, "not an ntfy server") {
+		t.Fatalf("plain gateway: %+v", d)
+	}
+
+	// ntfy without a token: the topic is left to the gateway's rules.
+	gw.mu.Lock()
+	gw.ntfy, gw.token = true, "tk_secret"
+	gw.mu.Unlock()
+	me.expect(200, "PUT", "/me/push/devices/"+d.ID, ph.register(gw.URL+"/upOpen22?up=1"), &d)
+	if d.TopicStatus != push.TopicOpen || !strings.Contains(d.TopicNote, "*:up*:write-only") {
+		t.Fatalf("no token: %+v", d)
+	}
+
+	// A wrong token is reported.
+	me.expect(200, "PUT", "/admin/settings", map[string]any{"push.ntfy_token": "tk_wrong"}, nil)
+	me.expect(200, "PUT", "/me/push/devices/"+d.ID, ph.register(gw.URL+"/upWrong3?up=1"), &d)
+	if d.TopicStatus != push.TopicFailed || !strings.Contains(d.TopicNote, "refused") {
+		t.Fatalf("wrong token: %+v", d)
+	}
+
+	// With the token, the topic is reserved: readable by everyone (the
+	// phone), writable by MailDaemon, which publishes with the token while
+	// still signing with VAPID.
+	me.expect(200, "PUT", "/admin/settings", map[string]any{"push.ntfy_token": "tk_secret"}, nil)
+	me.expect(200, "GET", "/me/push", nil, &st)
+	if st.Topics != "automatic" {
+		t.Fatalf("topics with a token: %q", st.Topics)
+	}
+	me.expect(200, "PUT", "/me/push/devices/"+d.ID, ph.register(gw.URL+"/upTopic44?up=1"), &d)
+	gw.mu.Lock()
+	everyone := gw.reserved["upTopic44"]
+	gw.mu.Unlock()
+	if d.TopicStatus != push.TopicReserved || everyone != "read-only" {
+		t.Fatalf("reserved: %+v (everyone %q)", d, everyone)
+	}
+	me.expect(200, "POST", "/me/push/devices/"+d.ID+"/test", nil, nil)
+	r, pl := gw.receive(t, ph)
+	auth, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("auth"))
+	if pl.Type != "test" || string(auth) != "Bearer tk_secret" || !strings.HasPrefix(r.Header.Get("Authorization"), "vapid ") || r.URL.Query().Get("up") != "1" {
+		t.Fatalf("publish: auth %q, header %q, query %q", auth, r.Header.Get("Authorization"), r.URL.RawQuery)
+	}
+
+	// A new endpoint for the phone releases the old topic; removing the phone releases its topic.
+	me.expect(200, "PUT", "/me/push/devices/"+d.ID, ph.register(gw.URL+"/upTopic55?up=1"), &d)
+	gw.mu.Lock()
+	_, old := gw.reserved["upTopic44"]
+	_, cur := gw.reserved["upTopic55"]
+	gw.mu.Unlock()
+	if old || !cur {
+		t.Fatalf("new endpoint: reservations %v", gw.reserved)
+	}
+	me.expect(204, "DELETE", "/me/push/devices/"+d.ID, nil, nil)
+	gw.mu.Lock()
+	n := len(gw.reserved)
+	gw.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("removed phone: reservations %v", gw.reserved)
 	}
 }

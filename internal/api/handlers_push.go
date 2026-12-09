@@ -5,9 +5,11 @@ package api
 // Organizations choose which gateways may be used.
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/push"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -42,7 +44,7 @@ func (s *Server) pushStatus(w http.ResponseWriter, r *http.Request) error {
 	for _, g := range cfg.Gateways {
 		gateways = append(gateways, strings.TrimSuffix(g.String(), "/"))
 	}
-	out := map[string]any{"available": cfg.Enabled && len(gateways) > 0, "gateways": gateways}
+	out := map[string]any{"available": cfg.Enabled && len(gateways) > 0, "gateways": gateways, "topics": cfg.TopicSummary()}
 	switch {
 	case !cfg.Enabled:
 		out["reason"] = "Your organization does not send phone notifications. An administrator can turn them on under Settings."
@@ -107,7 +109,29 @@ func (s *Server) savePushDevice(w http.ResponseWriter, r *http.Request) error {
 	if d.ID != "" {
 		status = http.StatusOK
 	}
-	if err := s.withMail(r, func(tx *store.Tx) error { return tx.SavePushDevice(&d) }); err != nil {
+	var old *store.PushDevice
+	if err := s.withMail(r, func(tx *store.Tx) error {
+		if d.ID != "" {
+			if prev, err := tx.PushDevice(d.ID); err == nil && prev.Endpoint != d.Endpoint {
+				old = prev
+			}
+		}
+		return tx.SavePushDevice(&d)
+	}); err != nil {
+		return err
+	}
+	// Create the phone's topic on the gateway, if MailDaemon can.
+	cfg, err := s.pushConfig(r)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if old != nil && old.TopicStatus == push.TopicReserved {
+		cfg.Unprovision(ctx, old.Endpoint)
+	}
+	d.TopicStatus, d.TopicNote = cfg.Provision(ctx, d.Endpoint)
+	if err := s.withMail(r, func(tx *store.Tx) error { return tx.SetPushTopic(d.ID, d.TopicStatus, d.TopicNote) }); err != nil {
 		return err
 	}
 	if status == http.StatusCreated {
@@ -120,16 +144,22 @@ func (s *Server) savePushDevice(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) deletePushDevice(w http.ResponseWriter, r *http.Request) error {
-	var name string
-	if err := s.withMail(r, func(tx *store.Tx) error {
-		d, err := tx.PushDevice(r.PathValue("id"))
-		if err != nil {
+	var gone *store.PushDevice
+	if err := s.withMail(r, func(tx *store.Tx) (err error) {
+		if gone, err = tx.PushDevice(r.PathValue("id")); err != nil {
 			return err
 		}
-		name = d.Name
-		return tx.DeletePushDevice(d.ID)
+		return tx.DeletePushDevice(gone.ID)
 	}); err != nil {
 		return err
+	}
+	name := gone.Name
+	if gone.TopicStatus == push.TopicReserved {
+		if cfg, err := s.pushConfig(r); err == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			cfg.Unprovision(ctx, gone.Endpoint)
+			cancel()
+		}
 	}
 	if err := s.auditUser(r, "push.device_removed", name); err != nil {
 		return err

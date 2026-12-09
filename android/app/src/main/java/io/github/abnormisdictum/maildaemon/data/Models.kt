@@ -316,6 +316,9 @@ data class PushDevice(
     @SerialName("only_important") val onlyImportant: Boolean = false,
     @SerialName("last_sent_at") val lastSentAt: String? = null,
     @SerialName("last_error") val lastError: String = "",
+    /** Whether the server created this phone's topic on the gateway: reserved, open, unsupported or failed. */
+    @SerialName("topic_status") val topicStatus: String = "",
+    @SerialName("topic_note") val topicNote: String = "",
 )
 
 @Serializable
@@ -323,6 +326,8 @@ data class PushStatus(
     val available: Boolean = false,
     val reason: String = "",
     val gateways: List<String> = emptyList(),
+    /** "automatic" when the server creates topics on the gateway, else "manual". */
+    val topics: String = "",
     @SerialName("vapid_public_key") val vapidPublicKey: String = "",
     val devices: List<PushDevice> = emptyList(),
 )
