@@ -316,13 +316,13 @@ class AppTest {
         requests.clear()
         context.getSharedPreferences("maildaemon", 0).edit().putString("swipe_right", "star").putString("swipe_left", "delete").commit()
         val again = signInAgain()
-        compose.onNodeWithTag("swipe-o4", useUnmergedTree = true).performTouchInput { swipeRight() }
-        until("star request") { bodies().any { it.contains("\"type\":\"star\"") && it.contains("o4") } }
-        compose.onNodeWithTag("swipe-o5", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        compose.onNodeWithTag("swipe-o2", useUnmergedTree = true).performTouchInput { swipeRight() }
+        until("star request") { bodies().any { it.contains("\"type\":\"star\"") && it.contains("o2") } }
+        compose.onNodeWithTag("swipe-o3", useUnmergedTree = true).performTouchInput { swipeLeft() }
         waitFor("Delete this message?")
         assertTrue("nothing is deleted before the user chooses", bodies().none { it.contains("\"type\":\"delete\"") })
         compose.onNode(hasText("Delete here") and hasClickAction()).performClick()
-        until("delete request") { bodies().any { it.contains("\"type\":\"delete\"") && it.contains("\"from_server\":false") && it.contains("o5") } }
+        until("delete request") { bodies().any { it.contains("\"type\":\"delete\"") && it.contains("\"from_server\":false") && it.contains("o3") } }
         again.close()
     }
 
