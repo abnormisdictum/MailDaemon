@@ -81,6 +81,18 @@ class Api(private val store: AppStore) {
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(false)
+        .followSslRedirects(false)
+        // The app talks to the MailDaemon server chosen at setup and to
+        // nothing else: every request on the wire is checked, so no code
+        // path (redirects included) can reach another host.
+        .addNetworkInterceptor { chain ->
+            val url = chain.request().url
+            val base = baseUrl()
+            if (base == null || url.scheme != base.scheme || url.host != base.host || url.port != base.port) {
+                throw IOException("Blocked: the app only connects to your MailDaemon server.")
+            }
+            chain.proceed(chain.request())
+        }
         .addInterceptor { chain ->
             chain.proceed(
                 chain.request().newBuilder()

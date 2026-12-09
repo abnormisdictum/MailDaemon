@@ -258,6 +258,38 @@ single-use code valid for 2 minutes. The app exchanges the code and the
 secret for a session with `POST /auth/oidc/app`; another app that catches
 the redirect has the code but not the secret.
 
+### Network access and dependencies
+
+The app connects to one server only: the MailDaemon server chosen at setup.
+- **Every request is checked:** each request the app sends is compared with
+  that server's address (scheme, host and port) and refused otherwise,
+  redirects included.
+- **Email view:** loads only from the server (remote images through the
+  server's proxy). The system WebView's Safe Browsing lookups and usage
+  metrics are turned off.
+- **Everything is in the APK:** every library, icon and font is packaged,
+  and the app has no update checker, analytics or crash reporting.
+- **No Google services:** the app does not use Google Play services or
+  Firebase. The build fails if a dependency brings in Google Play services,
+  Firebase, Google's HTTP client or a crash reporter. CI also checks the
+  built APK's classes and manifest and lists its permissions.
+- **Notifications** come through the UnifiedPush distributor app you choose
+  (such as ntfy), which connects to your organization's push server; the
+  MailDaemon app itself opens no connection for them.
+
+Other apps do their own networking when you use them from MailDaemon: the
+browser for single sign-on and for links you open, an app store when you
+tap *Get ntfy*, and the distributor app. Android itself resolves the
+server's name (DNS) and updates the system WebView.
+
+It runs on Android 8.0 (API 26) and newer, on AOSP builds such as LineageOS
+or GrapheneOS, without Google Play services, rooted or not. Where the phone
+lacks a part it uses:
+- no WebView: messages are shown as text;
+- no browser: single sign-on says it needs one;
+- a keystore that does not work: the session is kept in memory only, and
+  you sign in again after a restart.
+
 ### Building the APK
 
 The `android` workflow lints, runs the unit tests and builds a debug and a

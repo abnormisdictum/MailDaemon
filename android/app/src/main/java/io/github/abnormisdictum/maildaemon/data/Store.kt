@@ -27,10 +27,12 @@ class AppStore(context: Context) {
         set(v) = prefs.edit().putBoolean("allow_http", v).apply()
 
     var session: String?
-        get() = prefs.getString("session", null)?.let { decrypt(it) }
+        get() = memorySession ?: prefs.getString("session", null)?.let { decrypt(it) }
         set(v) {
-            if (v == null) prefs.edit().remove("session").apply()
-            else prefs.edit().putString("session", encrypt(v)).apply()
+            memorySession = null
+            val sealed = v?.let { encrypt(it) }
+            if (sealed == null) prefs.edit().remove("session").apply()
+            else prefs.edit().putString("session", sealed).apply()
         }
 
     var lastEmail: String
@@ -101,6 +103,7 @@ class AppStore(context: Context) {
         set(v) = prefs.edit().putString("sso_verifier", v).apply()
 
     fun signOut() {
+        memorySession = null
         prefs.edit().remove("session").remove("push_device_id").remove("sso_verifier").apply()
     }
 
@@ -120,7 +123,21 @@ class AppStore(context: Context) {
         return gen.generateKey()
     }
 
-    private fun encrypt(plain: String): String {
+    /**
+     * The session when the phone's keystore cannot be used (some custom
+     * ROMs): kept in memory only, so the user signs in again after a restart.
+     */
+    @Volatile
+    private var memorySession: String? = null
+
+    private fun encrypt(plain: String): String? = try {
+        encryptOrThrow(plain)
+    } catch (e: Exception) {
+        memorySession = plain
+        null
+    }
+
+    private fun encryptOrThrow(plain: String): String {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
         val out = c.iv + c.doFinal(plain.toByteArray())

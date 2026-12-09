@@ -211,7 +211,7 @@ fun MessageScreen(m: AppModel, mail: MailModel, id: String) {
             d == null && error != null -> Centered(error!!, Modifier.padding(pad))
             d == null -> Loading(Modifier.padding(pad))
             else -> {
-                val html = d.view.format == "html"
+                val html = d.view.format == "html" && webViewAvailable(context)
                 Column(Modifier.padding(pad).fillMaxSize().let { if (html) it else it.verticalScroll(rememberScrollState()) }) {
                     Header(d, details, onToggle = { details = !details }, onUntag = { act(MailAction("untag", tags = listOf(it))) })
                     summary?.let { s ->
@@ -255,7 +255,7 @@ fun MessageScreen(m: AppModel, mail: MailModel, id: String) {
                         }
                     }
                     HorizontalDivider()
-                    if (html) {
+                    if (html && webViewAvailable(context)) {
                         MailWebView(m.api, m.store.serverUrl, "/mail/messages/${d.id}/html" + if (external) "?external=1" else "", Modifier.weight(1f).fillMaxWidth())
                     } else {
                         SelectionContainer {
@@ -399,6 +399,17 @@ private suspend fun openPart(context: Context, api: Api, p: Part) {
 }
 
 /**
+ * Whether this phone has a WebView. Some minimal ROMs have none; messages
+ * are then shown as text.
+ */
+private fun webViewAvailable(context: Context): Boolean = try {
+    android.webkit.WebSettings.getDefaultUserAgent(context)
+    true
+} catch (e: Exception) {
+    false
+}
+
+/**
  * Shows the server's sanitized HTML for a message. Scripts are off, and the
  * view only talks to the MailDaemon server: remote content is fetched
  * through the server's proxy, and links open in the browser.
@@ -423,6 +434,8 @@ private fun MailWebView(api: Api, server: String, path: String, modifier: Modifi
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
                 settings.setSupportMultipleWindows(false)
+                // No lookups at Google (Safe Browsing): the view only loads from the server.
+                settings.safeBrowsingEnabled = false
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         val u = request.url

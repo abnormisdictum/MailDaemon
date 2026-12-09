@@ -68,12 +68,11 @@ private fun copy(context: Context, text: String) {
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Push server", text))
 }
 
-private fun open(context: Context, uri: String, fallback: String? = null) {
-    try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    } catch (e: ActivityNotFoundException) {
-        if (fallback != null) open(context, fallback)
-    }
+private fun open(context: Context, uri: String): Boolean = try {
+    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    true
+} catch (e: ActivityNotFoundException) {
+    false
 }
 
 /**
@@ -107,7 +106,10 @@ fun PushChecks(
                             context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
                         }) { Text("Open notification settings") }
                         Push.Fix.InstallDistributor -> TextButton(onClick = {
-                            open(context, "market://details?id=io.heckel.ntfy", "https://docs.ntfy.sh/subscribe/phone/")
+                            // Opens the phone's app store (F-Droid, Aurora, Play…), if it has one.
+                            if (!open(context, "market://details?id=io.heckel.ntfy")) {
+                                onNotice("No app store found. Install ntfy (io.heckel.ntfy) from F-Droid or its APK.")
+                            }
                         }) { Text("Get ntfy") }
                         Push.Fix.ChooseDistributor -> TextButton(onClick = onChoose) { Text("Choose") }
                         Push.Fix.SetDistributorServer -> {

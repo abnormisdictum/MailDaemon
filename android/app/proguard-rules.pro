@@ -17,3 +17,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Tink's key downloader (google-http-client) is left out of the app on
+# purpose (see build.gradle.kts): the app never downloads anything.
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**

@@ -81,6 +81,23 @@ jobs:
           done
           (cd ../dist && sha256sum *.apk > SHA256SUMS)
 
+      # The app may talk to the MailDaemon server only: check the built APK
+      # for Google Play services, Firebase and other outside services, and
+      # list the permissions it asks for.
+      - name: Check the APK for outside services
+        run: |
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          "$bt/aapt2" dump permissions "$apk"
+          if "$bt/aapt2" dump xmltree --file AndroidManifest.xml "$apk" | grep -iE 'com\.google\.android\.gms|firebase|c2dm|com\.google\.android\.finsky'; then
+            echo "::error::The manifest refers to Google services"; exit 1
+          fi
+          tmp=$(mktemp -d); unzip -q -o "$apk" 'classes*.dex' -d "$tmp"
+          found=$(for d in "$tmp"/classes*.dex; do "$bt/dexdump" "$d" | grep -oE "Class descriptor *: 'L[^']+'" ; done \
+            | grep -E "Lcom/google/(android/gms|firebase|android/play|android/datatransport|api/client|mlkit)/|Lio/sentry/|Lcom/bugsnag/" | sort -u || true)
+          if [ -n "$found" ]; then echo "::error::The APK contains outside services:"; echo "$found"; exit 1; fi
+          echo "No Google Play services, Firebase or other outside services in the APK."
+
       - name: Remove signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"

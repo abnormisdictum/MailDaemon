@@ -73,6 +73,37 @@ android {
     }
 }
 
+configurations.configureEach {
+    // Tink (which the UnifiedPush connector uses to decrypt Web Push
+    // messages) can download Google's public keys through google-http-client.
+    // That code is never used, so the library is left out of the app.
+    exclude(group = "com.google.http-client")
+}
+
+// The app talks to the MailDaemon server only. It must not contain Google
+// Play services, Firebase, crash reporters or other libraries that talk to
+// outside servers: the build fails if one comes in through a dependency.
+val checkDependencies by tasks.registering {
+    description = "Fails if a library that talks to outside services is packaged."
+    val resolved = listOf("debugRuntimeClasspath", "releaseRuntimeClasspath").map { name ->
+        configurations.named(name).flatMap { it.incoming.artifacts.resolvedArtifacts }
+    }
+    doLast {
+        val forbidden = listOf(
+            "com.google.android.gms", "com.google.firebase", "com.google.android.play", "com.google.android.datatransport",
+            "com.google.mlkit", "com.google.http-client", "com.google.api-client", "com.google.android.libraries",
+            "io.sentry", "com.bugsnag", "com.crashlytics", "com.microsoft.appcenter", "com.onesignal", "io.branch",
+        )
+        val modules = resolved.flatMap { p -> p.get() }.mapNotNull {
+            (it.id.componentIdentifier as? org.gradle.api.artifacts.component.ModuleComponentIdentifier)?.let { m -> "${m.group}:${m.module}" }
+        }.toSortedSet()
+        val bad = modules.filter { m -> forbidden.any { f -> m.startsWith("$f:") || m.startsWith("$f.") } }
+        if (bad.isNotEmpty()) throw GradleException("Libraries that talk to outside services must not be packaged: $bad")
+        println("Checked ${modules.size} packaged libraries: none talks to outside services.")
+    }
+}
+tasks.named("preBuild") { dependsOn(checkDependencies) }
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

@@ -90,11 +90,22 @@ fun ServerScreen(m: AppModel) {
     }
 }
 
-fun openCustomTab(context: Context, url: String) {
+/**
+ * Opens a page in the phone's browser (a Custom Tab where the browser
+ * offers them). Returns false when the phone has no browser.
+ */
+fun openCustomTab(context: Context, url: String): Boolean {
     try {
         CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(url))
+        return true
     } catch (e: android.content.ActivityNotFoundException) {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        // No browser with Custom Tabs: any browser.
+    }
+    return try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (e: android.content.ActivityNotFoundException) {
+        false
     }
 }
 
@@ -135,7 +146,11 @@ fun LoginScreen(m: AppModel) {
         ) { if (m.busy) SmallSpinner() else Text("Sign in") }
         if (m.bootstrap.sso) {
             OutlinedButton(
-                onClick = { m.startSso(email) { openCustomTab(context, it) } },
+                onClick = {
+                    m.startSso(email) { url ->
+                        if (!openCustomTab(context, url)) m.error = "Single sign-on needs a web browser, and this phone has none."
+                    }
+                },
                 enabled = !m.busy && email.contains('@'),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Sign in with single sign-on") }
