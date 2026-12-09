@@ -81,6 +81,17 @@ data.
 The UI is a dependency-free single-page app embedded in the binary, with light
 and dark themes. It talks only to the REST API under `/api/v1`:
 
+**Appearance.** Under Account settings → Appearance each person picks the
+theme (light, dark or the system's, which follows the device live) and one of
+twenty accent colours, the same twenty as in the Android app. The choice is
+kept in the browser (`theme` and `accent` in local storage) and applied before
+the page paints, so there is no flash. Every tone is adjusted per theme so
+that links and outlines in the accent colour, and the text on buttons, meet
+the 4.5:1 contrast of WCAG AA: a pale amber stays amber on buttons, with dark
+text, and becomes a dark amber for links on white. `internal/web/theme.test.js`
+checks all twenty tones in both themes; `go test ./internal/web` runs it when
+Node.js is installed.
+
 | Area | Endpoints | Who |
 |---|---|---|
 | Setup and sign-in | `GET /bootstrap`, `POST /setup`, `POST /auth/login`, `POST /auth/mfa`, `POST /auth/passkey…`, `POST /auth/oidc/start`, `GET /auth/oidc/callback`, `POST /auth/oidc/app`, `POST /auth/logout` | Anyone |

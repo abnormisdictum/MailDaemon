@@ -1,7 +1,7 @@
 // MailDaemon single-page app: routing, layout and every view.
 import {
   h, api, ApiError, setAuthErrorHandler, toast, field, bindForm, formError, passwordsMatch,
-  openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme,
+  openDialog, confirmAction, fmtDate, fmtDateTime, fmtAgo, describeAgent, getTheme, setTheme, getAccent, setAccent, accents, onColor,
 } from "./lib.js";
 import { mailView } from "./mail/index.js";
 import { aiSettingsCard } from "./mail/ai.js";
@@ -644,6 +644,23 @@ async function accountView(main) {
     help: "Saved in this browser only." });
   themeSelect.querySelector("select").addEventListener("change", (e) => { setTheme(e.target.value); render(); });
 
+  // The accent colour: twenty tones, shown as they are; theme.js adjusts them
+  // where the text in that colour would not read.
+  const accentName = h("strong", null, getAccent());
+  const swatches = h("div", { class: "swatches", role: "group", "aria-label": "Accent colour" });
+  const drawSwatches = () => {
+    accentName.textContent = getAccent();
+    swatches.replaceChildren(...accents().map(([name, tone]) => h("button", {
+      type: "button", class: "swatch", title: name, "aria-label": name, "aria-pressed": String(getAccent() === name),
+      style: { background: tone, color: onColor(tone) },
+      onclick: () => { setAccent(name); drawSwatches(); },
+    }, icon("check", { size: 22 }))));
+  };
+  drawSwatches();
+  const accentPicker = h("div", { class: "field" },
+    h("span", { class: "label" }, "Accent colour: ", accentName), swatches,
+    h("span", { class: "help" }, "The Android app has its own accent colour."));
+
   const sessions = h("div", null, h("p", { class: "muted" }, "Loading…"));
   const ai = hasMail() ? h("section", { class: "card", id: "ai" }, h("h2", null, "AI"), h("p", { class: "muted" }, "Loading…")) : null;
   if (ai) aiSettingsCard().then((card) => ai.replaceWith(card)).catch((err) => ai.append(h("p", { class: "result bad" }, err.message)));
@@ -656,7 +673,7 @@ async function accountView(main) {
       h("p", { class: "muted" }, "Changing your password signs you out on all other devices."),
       passwordForm({ submitLabel: "Change password", onDone: async () => { toast("Password changed. Other devices were signed out."); await loadSessions(); } })),
     Object.assign(securityCard(), { id: "security" }),
-    h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect),
+    h("section", { class: "card" }, h("h2", null, "Appearance"), themeSelect, accentPicker),
     ai,
     phones,
     mcp,

@@ -305,15 +305,23 @@ export function describeAgent(ua) {
 
 // ---- theme ----
 
+// The work is done by theme.js, which also runs before the page paints.
 export function getTheme() {
-  return document.documentElement.dataset.theme || "system";
+  return window.mdTheme ? window.mdTheme.getMode() : "system";
 }
 
 export function setTheme(t) {
-  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-  else delete document.documentElement.dataset.theme;
-  try { localStorage.setItem("theme", t); } catch { /* storage unavailable */ }
+  window.mdTheme?.setMode(t);
 }
+
+// Accents are the twenty tones of theme.js ([name, tone] pairs).
+export const accents = () => window.mdTheme?.accents || [];
+export const getAccent = () => window.mdTheme?.getAccent() || "Blue";
+export function setAccent(name) {
+  window.mdTheme?.setAccent(name);
+}
+// onColor is the text colour, white or near black, that reads on a tone.
+export const onColor = (tone) => window.mdTheme?.onColor(tone) || "#ffffff";
 
 // ---- passkeys (WebAuthn) ----
 

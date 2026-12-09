@@ -10,6 +10,10 @@
   --accent: #2f6fde;
   --accent-hover: #255cc0;
   --accent-soft: #e6eefc;
+  /* The fill of buttons and switches. It is the accent itself unless the user
+     picked another tone (theme.js), which can need a different fill than the
+     colour used for text and outlines. */
+  --accent-fill: var(--accent);
   --on-accent: #ffffff;
   --danger: #c42f2a;
   --danger-soft: #fdeceb;
@@ -208,7 +212,7 @@ form { margin: 0; }
 
 .field { display: flex; flex-direction: column; gap: 0.3rem; margin-bottom: 1rem; }
 
-.field label { font-weight: 550; font-size: 0.9rem; }
+.field label, .field .label { font-weight: 550; font-size: 0.9rem; }
 
 .field .help { color: var(--muted); font-size: 0.85rem; }
 
@@ -281,8 +285,8 @@ button, .btn {
 button:hover { background: var(--surface-2); }
 button:disabled { opacity: 0.6; cursor: default; }
 
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.primary { background: var(--accent-fill); border-color: var(--accent); color: var(--on-accent); }
+button.primary:hover { background: var(--accent-hover); border-color: var(--accent); }
 
 button.danger { color: var(--danger); }
 button.danger:hover { background: var(--danger-soft); }
@@ -508,7 +512,7 @@ main.wide { max-width: none; padding: 0; }
 .list-title { flex: 1; min-width: 0; margin: 0; font-size: 1.05rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .splitter { cursor: col-resize; background: var(--border); background-clip: content-box; padding: 0 2px; touch-action: none; }
-.splitter:hover, .splitter:focus-visible { background: var(--accent); padding: 0 1px; outline: none; }
+.splitter:hover, .splitter:focus-visible { background: var(--accent-fill); padding: 0 1px; outline: none; }
 body.resizing { cursor: col-resize; user-select: none; }
 body.resizing iframe { pointer-events: none; }
 
@@ -841,7 +845,7 @@ html:has(dialog[open]) { overflow: hidden; }
 .rule-text .badge { margin-left: 0.4rem; }
 input.switch { appearance: none; width: 34px; height: 20px; border-radius: 999px; background: var(--border); position: relative; cursor: pointer; flex: none; transition: background 0.15s; }
 input.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--surface); transition: left 0.15s; }
-input.switch:checked { background: var(--accent); }
+input.switch:checked { background: var(--accent-fill); }
 input.switch:checked::after { left: 16px; }
 .rules .empty { color: var(--muted); }
 .rule-editor .subhead { flex-wrap: wrap; margin-top: 1rem; }
@@ -911,7 +915,7 @@ input.switch:checked::after { left: 16px; }
   .fab {
     display: flex; position: fixed; z-index: 20; right: 1rem; bottom: calc(1rem + env(safe-area-inset-bottom));
     width: 56px; height: 56px; border: 0; border-radius: 16px; padding: 0;
-    background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow); align-items: center; justify-content: center;
+    background: var(--accent-fill); color: var(--on-accent); box-shadow: var(--shadow); align-items: center; justify-content: center;
   }
   .fab:hover { background: var(--accent-hover); }
 
@@ -983,3 +987,17 @@ input.switch:checked::after { left: 16px; }
 /* AI clients (MCP): an example configuration */
 .code-block { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; background: var(--surface-2);
   padding: 0.6rem 0.8rem; border-radius: 6px; overflow-x: auto; white-space: pre; max-width: 100%; }
+
+/* Accent colour choice (account settings → Appearance). */
+.swatches { display: grid; grid-template-columns: repeat(10, 2.75rem); gap: 0.5rem; margin: 0.5rem 0 0.25rem; }
+@media (max-width: 40rem) { .swatches { grid-template-columns: repeat(5, 2.75rem); } }
+.swatch {
+  width: 2.75rem; height: 2.75rem; min-height: 0; padding: 0; border-radius: 50%;
+  border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--border);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.swatch:hover { box-shadow: 0 0 0 2px var(--muted); }
+.swatch[aria-pressed="true"] { box-shadow: 0 0 0 3px var(--text); }
+.swatch:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--text), var(--focus); }
+.swatch .icon { visibility: hidden; }
+.swatch[aria-pressed="true"] .icon { visibility: visible; }

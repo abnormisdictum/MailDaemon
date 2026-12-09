@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -30,5 +31,19 @@ func TestHandler(t *testing.T) {
 		if c.want != "" && !strings.Contains(rec.Body.String(), c.want) {
 			t.Errorf("%s: body does not contain %q", c.path, c.want)
 		}
+	}
+}
+
+// TestThemeScript runs theme.test.js, which checks that all twenty accent
+// colours give readable text in light and dark mode. It needs Node.js and is
+// skipped without it.
+func TestThemeScript(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	out, err := exec.Command(node, "theme.test.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("theme.test.js: %v\n%s", err, out)
 	}
 }
