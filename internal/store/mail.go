@@ -120,6 +120,15 @@ func (t *Tx) SetOAuthTokens(id, refresh, access string, expires time.Time) error
 	return err
 }
 
+// SetMicrosoftUsername switches a Microsoft account to the address Outlook
+// knows its mailbox by; the SMTP username follows when it was the same.
+func (t *Tx) SetMicrosoftUsername(id, username string) error {
+	_, err := t.exec(`UPDATE mail_accounts SET
+		smtp_username = CASE WHEN smtp_username = '' OR lower(smtp_username) = lower(in_username) THEN $2 ELSE smtp_username END,
+		in_username = $2 WHERE id = $1`, id, username)
+	return err
+}
+
 // MailAccountByID finds an account.
 func (t *Tx) MailAccountByID(id string) (*MailAccount, error) {
 	return scanAccount(t.queryRow(`SELECT `+accountCols+` FROM mail_accounts a WHERE a.id = $1`, id))

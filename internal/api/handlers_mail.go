@@ -491,6 +491,11 @@ func microsoftRefusal(tried []string, personal bool, detail string) string {
 	if !personal {
 		imap = "IMAP is off for the mailbox. For a work or school mailbox, the organization's Microsoft 365 administrator must allow IMAP for it (and for a personal Outlook.com mailbox, Settings → Mail → Forwarding and IMAP → “Let devices and apps use IMAP”)."
 	}
+	if strings.Contains(detail, "authenticated but not connected") {
+		return "Microsoft accepted the sign-in, but Outlook would not open a mailbox for " + strings.Join(tried, " or ") + " over IMAP (" + detail + "). Most often:\n" +
+			"1. " + imap + "\n" +
+			"2. You signed in to Microsoft with a different account than the mailbox you are adding: the code page may use the account already signed in in that browser. Sign in again from a private window and choose the right account."
+	}
 	return "Outlook refused the sign-in for " + strings.Join(tried, " and ") + " (" + detail + "). Outlook gives this same answer for several causes:\n" +
 		"1. " + imap + "\n" +
 		"2. You signed in to Microsoft with a different account than the mailbox you are adding: the code page may use the account already signed in in that browser. Sign in again from a private window and choose the right account.\n" +

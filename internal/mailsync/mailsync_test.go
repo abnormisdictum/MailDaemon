@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -663,3 +664,13 @@ func TestQuickRetries(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestMicrosoftAdvice(t *testing.T) {
+	notConnected := errors.New("sign-in failed: server said NO: User is authenticated but not connected.")
+	if a := microsoftAdvice("pat@outlook.com", []string{"pat@outlook.com"}, true, notConnected); !strings.Contains(a, "accepted the sign-in") || !strings.Contains(a, "Let devices and apps use IMAP") {
+		t.Fatalf("same account: %s", a)
+	}
+	if a := microsoftAdvice("pat@outlook.com", []string{"kim@outlook.com"}, false, notConnected); !strings.Contains(a, "sign-in is for kim@outlook.com, not pat@outlook.com") || !strings.Contains(a, "private browser window") {
+		t.Fatalf("other account: %s", a)
+	}
+}

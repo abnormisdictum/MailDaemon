@@ -257,6 +257,89 @@ func (w *Worker) accessToken(ctx context.Context, accountID string) (string, err
 	return tok.AccessToken, w.SaveTokens(ctx, a.ID, tok)
 }
 
+// signInNames refreshes an account's Microsoft token to learn which
+// addresses its sign-in is for (the ID token comes with every refresh).
+func (w *Worker) signInNames(ctx context.Context, accountID string) ([]string, error) {
+	mu, _ := w.tokens.LoadOrStore(accountID, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	var a *store.MailAccount
+	if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		a, err = tx.MailAccountByID(accountID)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	refresh, err := w.settings.Sealer.Open(a.OAuthRefreshToken, PasswordContext(a.ID, "oauth_refresh"))
+	if err != nil {
+		return nil, err
+	}
+	m, err := w.Microsoft(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := m.Refresh(ctx, refresh)
+	if err != nil {
+		return nil, err
+	}
+	return tok.Names, w.SaveTokens(ctx, a.ID, tok)
+}
+
+// microsoftMailbox handles Outlook refusing an account's Microsoft token.
+// Outlook opens a mailbox only under its own address, so if the sign-in is
+// for another of the account's addresses that Outlook accepts, the account
+// switches to it. Otherwise the error says what the refusal means.
+func (w *Worker) microsoftMailbox(ctx context.Context, a store.MailAccount, d mailclient.Dialer, ep mailclient.Endpoint, maxBytes int64, refused error) (*mailclient.IMAP, error) {
+	names, nerr := w.signInNames(ctx, a.ID)
+	if nerr != nil {
+		w.log.Warn("cannot learn the Microsoft sign-in's addresses", "account", a.ID, "err", nerr)
+	}
+	matches := false
+	for _, n := range names {
+		if strings.EqualFold(n, ep.Username) {
+			matches = true
+			continue
+		}
+		e := ep
+		e.Username = n
+		c, err := mailclient.DialIMAP(ctx, d, e, maxBytes)
+		if err != nil {
+			break
+		}
+		if err := c.Authenticate(e); err != nil {
+			c.Close()
+			continue
+		}
+		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error { return tx.SetMicrosoftUsername(a.ID, n) }); err != nil {
+			c.Close()
+			return nil, err
+		}
+		w.log.Info("Microsoft account switched to the mailbox's address", "account", a.ID, "username", n)
+		return c, nil
+	}
+	return nil, fmt.Errorf("IMAP: %s %s", strings.TrimSuffix(refused.Error(), "."), microsoftAdvice(ep.Username, names, matches, refused))
+}
+
+// microsoftAdvice says what Outlook's refusal means for this account.
+func microsoftAdvice(username string, names []string, matches bool, refused error) string {
+	imapOn := "For Outlook.com, Hotmail and Live mailboxes IMAP is off until you turn it on: in Outlook on the web open Settings → Mail → Forwarding and IMAP, " +
+		"turn on “Let devices and apps use IMAP” and Save. For a work or school mailbox, the organization's administrator must allow IMAP."
+	accepted := strings.Contains(refused.Error(), "authenticated but not connected")
+	switch {
+	case matches && accepted:
+		return "— Microsoft accepted the sign-in for " + username + ", but Outlook will not open that mailbox over IMAP. " + imapOn
+	case matches:
+		return "— Outlook refused the sign-in for " + username + ". " + imapOn + " If it is on, edit the account and sign in with Microsoft again."
+	case len(names) > 0:
+		return "— this account's Microsoft sign-in is for " + strings.Join(names, " / ") + ", not " + username +
+			", and Outlook opened no mailbox under either. If " + username + " is the mailbox you want, edit the account and sign in with Microsoft again, " +
+			"in a private browser window so that it does not reuse the account already signed in, and choose " + username + ". " + imapOn
+	default:
+		return "— Outlook refuses the sign-in when IMAP is off for the mailbox, when the username is not the mailbox's address, " +
+			"or when the Microsoft sign-in was for another account. " + imapOn + " Edit the account and test it to find out which."
+	}
+}
+
 // SaveTokens stores a Microsoft token pair encrypted.
 func (w *Worker) SaveTokens(ctx context.Context, accountID string, tok *oauth.Token) error {
 	refresh, err := w.settings.Sealer.Seal(tok.RefreshToken, PasswordContext(accountID, "oauth_refresh"))
@@ -344,13 +427,17 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	if err != nil {
 		return st, fmt.Errorf("IMAP: %w", err)
 	}
-	defer c.Close()
+	defer func() { c.Close() }()
 	if err := c.Authenticate(ep); err != nil {
-		if ep.OAuthToken != "" {
-			return st, fmt.Errorf("IMAP: %w. Outlook refuses the sign-in when IMAP is off for the mailbox (Outlook.com: Settings → Mail → Forwarding and IMAP), "+
-				"when the username is not the mailbox's address, or when the Microsoft sign-in was for another account; edit the account and test it to find out which", err)
+		if ep.OAuthToken == "" {
+			return st, fmt.Errorf("IMAP: %w", err)
 		}
-		return st, fmt.Errorf("IMAP: %w", err)
+		other, err := w.microsoftMailbox(ctx, a, d, ep, maxBytes, err)
+		if err != nil {
+			return st, err
+		}
+		c.Close()
+		c = other
 	}
 	if err := w.applyIMAPOps(ctx, a, c); err != nil {
 		return st, fmt.Errorf("IMAP: applying your changes: %w", err)
