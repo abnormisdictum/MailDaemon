@@ -28,6 +28,7 @@ class PushReceiverService : PushService() {
         if (instance != Push.INSTANCE || !message.decrypted) return
         val payload = Payload.parse(message.content) ?: return
         Notifications.show(this, payload)
+        if (payload.type == "mail") app.mailArrived.tryEmit(Unit)
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {

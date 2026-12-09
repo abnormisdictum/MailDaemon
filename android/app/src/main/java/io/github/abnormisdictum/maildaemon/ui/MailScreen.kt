@@ -136,7 +136,7 @@ fun MailScreen(m: AppModel, mail: MailModel) {
         ) { pad ->
             PullToRefreshBox(
                 isRefreshing = mail.refreshing,
-                onRefresh = { mail.refresh() },
+                onRefresh = { mail.refresh(pull = true) },
                 modifier = Modifier.padding(pad).fillMaxSize(),
             ) {
                 MessageList(m, mail)
@@ -264,6 +264,12 @@ private fun FilterMenu(mail: MailModel, open: Boolean, onClose: () -> Unit) {
         item("Subject", f.sort == "subject") { it.copy(sort = "subject") }
         item("Size", f.sort == "size") { it.copy(sort = "size") }
         item("Ascending", f.ascending) { it.copy(ascending = !it.ascending) }
+        HorizontalDivider()
+        DropdownMenuItem(
+            text = { Text("Group by starred and importance") },
+            leadingIcon = { if (mail.grouped) Icon(Icons.Filled.Check, contentDescription = null) else Spacer(Modifier.size(24.dp)) },
+            onClick = { mail.toggleGrouped() },
+        )
         if (f.active) {
             HorizontalDivider()
             DropdownMenuItem(text = { Text("Clear filters") }, onClick = {
@@ -356,20 +362,23 @@ private fun SelectionBar(mail: MailModel, ask: (Ask) -> Unit) {
 @Composable
 private fun MessageList(m: AppModel, mail: MailModel) {
     val state = rememberLazyListState()
-    val groups = mail.messages.groupBy { Group.of(it) }
-    val showHeaders = groups.size > 1 || (groups.keys.singleOrNull() ?: Group.Other) != Group.Other
+    val lists = mail.lists
+    val grouped = lists.size > 1 || lists.firstOrNull()?.group != Group.All
+    // One plain list loads more by itself at its end; groups have a button each.
+    val single = lists.singleOrNull()?.takeIf { it.group == Group.All }
     val nearEnd by remember {
         derivedStateOf {
-            val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            last >= state.layoutInfo.totalItemsCount - 10
+            val info = state.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 10
         }
     }
-    LaunchedEffect(nearEnd, mail.messages.size) { if (nearEnd) mail.loadMore() }
+    LaunchedEffect(nearEnd, single?.messages?.size) { if (nearEnd && single?.hasMore == true) mail.loadMore(Group.All) }
 
-    if (mail.messages.isEmpty()) {
+    if (mail.total == 0) {
         when {
             mail.loading -> Loading()
-            mail.loadError != null -> Centered(mail.loadError!!) { TextButton(onClick = { mail.refresh() }) { Text("Try again") } }
+            mail.loadError != null -> Centered(mail.loadError!!) { TextButton(onClick = { mail.refresh(pull = true) }) { Text("Try again") } }
             else -> LazyColumn(Modifier.fillMaxSize()) {
                 item { Centered(if (mail.filter.query.isNotBlank() || mail.filter.active) "No messages match." else "No messages here.") }
             }
@@ -377,32 +386,41 @@ private fun MessageList(m: AppModel, mail: MailModel) {
         return
     }
     LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
-        for (g in Group.entries) {
-            val list = groups[g] ?: continue
-            val open = g !in mail.collapsed
-            if (showHeaders) {
-                stickyHeader(key = "g-" + g.name) { GroupHeader(g, list.size, open) { mail.toggleGroup(g) } }
+        for (gl in lists) {
+            if (grouped && gl.total == 0) continue
+            val g = gl.group
+            val open = !grouped || g !in mail.collapsed
+            if (grouped) {
+                stickyHeader(key = "g-" + g.name) { GroupHeader(g, gl.total, open) { mail.toggleGroup(g) } }
             }
-            if (open || !showHeaders) {
-                items(list, key = { it.id }) { msg ->
-                    MessageRow(
-                        msg,
-                        selected = mail.allMatching || msg.id in mail.selected,
-                        onClick = { if (mail.selecting) mail.toggle(msg.id) else m.navigate(Screen.Message(msg.id)) },
-                        onLongClick = { mail.toggle(msg.id) },
-                        onStar = { mail.apply(Target.Ids(listOf(msg.id)), MailAction(if (msg.starred) "unstar" else "star")) },
-                    )
-                    HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            if (!open) continue
+            items(gl.messages, key = { "${g.name}-${it.id}" }) { msg ->
+                MessageRow(
+                    msg,
+                    selected = mail.allMatching || msg.id in mail.selected,
+                    onClick = { if (mail.selecting) mail.toggle(msg.id) else m.navigate(Screen.Message(msg.id)) },
+                    onLongClick = { mail.toggle(msg.id) },
+                    onStar = { mail.apply(Target.Ids(listOf(msg.id)), MailAction(if (msg.starred) "unstar" else "star")) },
+                )
+                HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            }
+            if (mail.loadingMore == g || (gl.messages.isEmpty() && gl.total > 0)) {
+                item(key = "more-" + g.name) { Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) { SmallSpinner() } }
+            } else if (gl.hasMore && single == null) {
+                item(key = "more-" + g.name) {
+                    TextButton(onClick = { mail.loadMore(g) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Show more (${gl.total - gl.messages.size} more)")
+                    }
                 }
             }
         }
         item(key = "footer") {
             Box(Modifier.fillMaxWidth().padding(16.dp, 16.dp, 16.dp, 88.dp), contentAlignment = Alignment.Center) {
-                when {
-                    mail.loading -> SmallSpinner()
-                    mail.loadError != null -> TextButton(onClick = { mail.loadMore() }) { Text("Could not load more. Try again") }
-                    !mail.hasMore -> Text("${mail.messages.size} of ${mail.total}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                Text(
+                    if (mail.total == 1) "1 message" else "${mail.total} messages",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

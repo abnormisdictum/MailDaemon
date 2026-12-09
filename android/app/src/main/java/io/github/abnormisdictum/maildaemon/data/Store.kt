@@ -102,6 +102,15 @@ class AppStore(context: Context) {
         get() = prefs.getStringSet("collapsed_accounts", emptySet())?.toSet() ?: emptySet()
         set(v) = prefs.edit().putStringSet("collapsed_accounts", v).apply()
 
+    /** The message list is grouped by starred and importance; groups folded. */
+    var listGrouped: Boolean
+        get() = prefs.getBoolean("list_grouped", true)
+        set(v) = prefs.edit().putBoolean("list_grouped", v).apply()
+
+    var collapsedGroups: Set<String>
+        get() = prefs.getStringSet("collapsed_groups", emptySet())?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("collapsed_groups", v).apply()
+
     /** The tags are hidden in the folder list. */
     var tagsCollapsed: Boolean
         get() = prefs.getBoolean("tags_collapsed", false)

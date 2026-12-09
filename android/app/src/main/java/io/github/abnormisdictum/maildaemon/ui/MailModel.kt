@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.abnormisdictum.maildaemon.data.Api
 import io.github.abnormisdictum.maildaemon.data.ApiException
+import io.github.abnormisdictum.maildaemon.data.AppStore
 import io.github.abnormisdictum.maildaemon.data.MailAccount
 import io.github.abnormisdictum.maildaemon.data.MailAction
 import io.github.abnormisdictum.maildaemon.data.Mailbox
@@ -23,6 +24,9 @@ import io.github.abnormisdictum.maildaemon.data.syncAccount
 import io.github.abnormisdictum.maildaemon.data.tags
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** What the list shows: everything, one folder, or one tag. */
@@ -45,15 +49,22 @@ data class Filter(
     val active: Boolean get() = unread || starred || important || attachments
 }
 
-/** The groups the list is divided into, in order. */
-enum class Group(val title: String) {
-    Starred("Starred"),
-    Important("Important"),
-    Other("Other"),
-    Low("Low importance"),
+/**
+ * The groups the list is divided into, in order, as in the web app. Each is
+ * asked from the server on its own, with its own total and pages, so the
+ * counts are the server's and do not grow while pages load.
+ */
+enum class Group(val title: String, val query: Map<String, String>) {
+    Starred("Starred", mapOf("starred" to "1")),
+    Important("Important", mapOf("starred" to "0", "importance" to "1")),
+    Other("Everything else", mapOf("starred" to "0", "importance" to "0")),
+    Low("Low priority", mapOf("starred" to "0", "importance" to "-1")),
+    All("Messages", emptyMap()),
     ;
 
     companion object {
+        val grouped = listOf(Starred, Important, Other, Low)
+
         fun of(m: MessageSummary): Group = when {
             m.starred -> Starred
             m.importance > 0 -> Important
@@ -63,8 +74,18 @@ enum class Group(val title: String) {
     }
 }
 
+/** One group of the list: the messages loaded so far, how many there are, the next page. */
+data class GroupList(val group: Group, val messages: List<MessageSummary>, val total: Int, val next: String) {
+    val hasMore: Boolean get() = next.isNotEmpty()
+}
+
 /** The folder tree, the message list and the selection. */
-class MailModel(private val api: Api, private val scope: CoroutineScope, private val tell: (String?) -> Unit) {
+class MailModel(
+    private val api: Api,
+    private val scope: CoroutineScope,
+    private val store: AppStore,
+    private val tell: (String?) -> Unit,
+) {
     var accounts by mutableStateOf<List<MailAccount>>(emptyList())
         private set
     var mailboxes by mutableStateOf<List<Mailbox>>(emptyList())
@@ -77,16 +98,26 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
     var filter by mutableStateOf(Filter())
         private set
 
-    val messages = mutableStateListOf<MessageSummary>()
-    var total by mutableStateOf(0)
+    /** The groups shown, in order; one list (Group.All) when not grouped. */
+    var lists by mutableStateOf<List<GroupList>>(emptyList())
         private set
-    private var next = ""
+    val messages: List<MessageSummary> get() = lists.flatMap { it.messages }
+    val total: Int get() = lists.sumOf { it.total }
+
+    /** Group by starred and importance (remembered), as in the web app. */
+    var grouped by mutableStateOf(store.listGrouped)
+        private set
     var loading by mutableStateOf(false)
+        private set
+    var loadingMore by mutableStateOf<Group?>(null)
         private set
     var refreshing by mutableStateOf(false)
         private set
     var loadError by mutableStateOf<String?>(null)
         private set
+
+    /** What each place showed last, so coming back shows it at once. */
+    private val cache = HashMap<String, List<GroupList>>()
 
     /** Selected messages; or, with [allMatching], every message the list matches. */
     val selected = mutableStateListOf<String>()
@@ -94,9 +125,15 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
         private set
     val selecting: Boolean get() = selected.isNotEmpty() || allMatching
 
-    val collapsed = mutableStateListOf<Group>()
+    val collapsed = mutableStateListOf<Group>().apply {
+        addAll(store.collapsedGroups.mapNotNull { n -> Group.entries.firstOrNull { it.name == n } })
+    }
 
     private var loadJob: Job? = null
+
+    private companion object {
+        const val PAGE = 50
+    }
 
     init {
         refresh()
@@ -129,9 +166,13 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
         if (f.ascending) put("order", "asc")
     }
 
-    /** Reloads folders, tags and the first page of messages. */
-    fun refresh() {
-        refreshing = true
+    /**
+     * Reloads folders, tags and the list. With pull set, the pull-to-refresh
+     * indicator shows; otherwise the new counts and messages simply replace
+     * the old ones when they arrive.
+     */
+    fun refresh(pull: Boolean = false) {
+        if (pull) refreshing = true
         scope.launch {
             try {
                 accounts = api.accounts()
@@ -139,52 +180,89 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
                 tags = api.tags()
                 // Keep the shown folder current (its counts and name).
                 (place as? Place.Folder)?.let { f -> mailboxes.find { it.id == f.mailbox.id }?.let { place = Place.Folder(it) } ?: run { place = Place.All } }
-                if (place == Place.All && messages.isEmpty()) {
+                if (place == Place.All && lists.isEmpty()) {
                     mailboxes.firstOrNull { it.role == "inbox" }?.takeIf { accounts.size == 1 }?.let { place = Place.Folder(it) }
                 }
             } catch (e: ApiException) {
                 tell(e.message)
             }
-            reload()
+            reload(quiet = true).join()
             refreshing = false
         }
     }
 
-    private fun reload() {
+    /** New mail arrived (a notification): update counts and the list quietly. */
+    fun newMail() {
+        cache.clear()
+        refresh()
+    }
+
+    private fun groups(): List<Group> = if (grouped && !filter.starred && !filter.important) Group.grouped else listOf(Group.All)
+
+    private fun cacheKey() = "$place|$filter|${groups()}"
+
+    private suspend fun fetch(g: Group, after: String = "", limit: Int = PAGE): GroupList {
+        val page = api.messages(params() + g.query + mapOf("limit" to "$limit") + if (after.isEmpty()) emptyMap() else mapOf("after" to after))
+        return GroupList(g, page.messages, page.total, page.next)
+    }
+
+    /**
+     * Loads every group at once and shows them together. What the place
+     * showed last is shown meanwhile, so counts do not start from nothing.
+     */
+    private fun reload(quiet: Boolean = false): Job {
         loadJob?.cancel()
-        next = ""
-        clearSelection()
-        loadJob = scope.launch { load(first = true) }
-    }
-
-    fun loadMore() {
-        if (loading || next.isEmpty()) return
-        loadJob = scope.launch { load(first = false) }
-    }
-
-    private suspend fun load(first: Boolean) {
-        loading = true
-        loadError = null
-        try {
-            val params = params() + if (first) emptyMap() else mapOf("after" to next)
-            val page = api.messages(params + ("limit" to "50"))
-            if (first) {
-                messages.clear()
-                total = page.total
+        if (!quiet) clearSelection()
+        val key = cacheKey()
+        cache[key]?.let { if (!quiet) lists = it }
+        if (!quiet && cache[key] == null) lists = emptyList()
+        val wanted = groups()
+        val job = scope.launch {
+            loading = lists.isEmpty()
+            loadError = null
+            try {
+                val fresh = coroutineScope {
+                    wanted.map { g -> async { fetch(g, limit = if (g in collapsed && g != Group.All) 1 else PAGE) } }.awaitAll()
+                }.map { gl -> if (gl.group in collapsed && gl.group != Group.All) gl.copy(messages = emptyList(), next = "") else gl }
+                lists = fresh
+                cache[key] = fresh
+                val visible = messages.mapTo(HashSet()) { it.id }
+                selected.retainAll(visible)
+            } catch (e: ApiException) {
+                loadError = e.message
+            } finally {
+                loading = false
             }
-            val known = messages.mapTo(HashSet()) { it.id }
-            messages.addAll(page.messages.filter { it.id !in known })
-            next = page.next
-        } catch (e: ApiException) {
-            loadError = e.message
-        } finally {
-            loading = false
+        }
+        loadJob = job
+        return job
+    }
+
+    /** Loads the next page of one group. */
+    fun loadMore(g: Group) {
+        val cur = lists.firstOrNull { it.group == g } ?: return
+        if (loadingMore != null || !cur.hasMore) return
+        loadingMore = g
+        scope.launch {
+            try {
+                val page = fetch(g, cur.next)
+                val known = cur.messages.mapTo(HashSet()) { it.id }
+                replace(cur.copy(messages = cur.messages + page.messages.filter { it.id !in known }, next = page.next))
+            } catch (e: ApiException) {
+                tell(e.message)
+            } finally {
+                loadingMore = null
+            }
         }
     }
 
-    val hasMore: Boolean get() = next.isNotEmpty()
+    private fun replace(gl: GroupList) {
+        lists = lists.map { if (it.group == gl.group) gl else it }
+        cache[cacheKey()] = lists
+    }
 
     fun open(p: Place) {
+        if (p == place && filter.query.isEmpty() && lists.isNotEmpty()) return
         place = p
         filter = filter.copy(query = "")
         reload()
@@ -193,6 +271,12 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
     fun applyFilter(f: Filter) {
         if (f == filter) return
         filter = f
+        reload()
+    }
+
+    fun toggleGrouped() {
+        grouped = !grouped
+        store.listGrouped = grouped
         reload()
     }
 
@@ -222,7 +306,25 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
     fun target(): Target = if (allMatching) Target.Filter(params(), total) else Target.Ids(selected.toList())
 
     fun toggleGroup(g: Group) {
-        if (!collapsed.remove(g)) collapsed.add(g)
+        if (!collapsed.remove(g)) {
+            collapsed.add(g)
+        } else {
+            // Opened: load its first page if it was not loaded while folded.
+            val cur = lists.firstOrNull { it.group == g }
+            if (cur != null && cur.messages.isEmpty() && cur.total > 0) {
+                loadingMore = g
+                scope.launch {
+                    try {
+                        replace(fetch(g))
+                    } catch (e: ApiException) {
+                        tell(e.message)
+                    } finally {
+                        loadingMore = null
+                    }
+                }
+            }
+        }
+        store.collapsedGroups = collapsed.map { it.name }.toSet()
     }
 
     // ---- changes ----
@@ -241,13 +343,20 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
                     tell("${r.done} changed.")
                 }
                 val ids = (target as? Target.Ids)?.ids?.toSet()
-                if (ids == null || action.type in setOf("move", "delete")) {
-                    if (ids != null) messages.removeAll { it.id in ids }
-                    clearSelection()
-                    refresh()
-                } else {
-                    updateLocal(ids, action)
-                    clearSelection()
+                cache.clear()
+                clearSelection()
+                when {
+                    ids == null -> refresh()
+                    action.type in setOf("move", "delete") -> {
+                        ids.forEach { removeLocal(it) }
+                        refresh()
+                    }
+                    // These move messages between groups: ask the server again.
+                    action.type in setOf("star", "unstar", "importance") -> {
+                        updateLocal(ids, action)
+                        reload(quiet = true)
+                    }
+                    else -> updateLocal(ids, action)
                 }
                 done()
             } catch (e: ApiException) {
@@ -257,19 +366,19 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
     }
 
     private fun updateLocal(ids: Set<String>, a: MailAction) {
-        for (i in messages.indices) {
-            val m = messages[i]
-            if (m.id !in ids) continue
-            messages[i] = when (a.type) {
-                "seen" -> m.copy(seen = true)
-                "unseen" -> m.copy(seen = false)
-                "star" -> m.copy(starred = true)
-                "unstar" -> m.copy(starred = false)
-                "importance" -> m.copy(importance = a.importance ?: 0)
-                "tag" -> m.copy(tags = (m.tags.orEmpty() + a.tags.orEmpty()).distinct())
-                "untag" -> m.copy(tags = m.tags.orEmpty() - a.tags.orEmpty().toSet())
-                else -> m
-            }
+        lists = lists.map { gl ->
+            gl.copy(messages = gl.messages.map { m ->
+                if (m.id !in ids) m else when (a.type) {
+                    "seen" -> m.copy(seen = true)
+                    "unseen" -> m.copy(seen = false)
+                    "star" -> m.copy(starred = true)
+                    "unstar" -> m.copy(starred = false)
+                    "importance" -> m.copy(importance = a.importance ?: 0)
+                    "tag" -> m.copy(tags = (m.tags.orEmpty() + a.tags.orEmpty()).distinct())
+                    "untag" -> m.copy(tags = m.tags.orEmpty() - a.tags.orEmpty().toSet())
+                    else -> m
+                }
+            })
         }
         if (a.type == "tag" || a.type == "untag" || a.type == "seen" || a.type == "unseen") {
             scope.launch {
@@ -285,12 +394,16 @@ class MailModel(private val api: Api, private val scope: CoroutineScope, private
 
     /** Called when a message was read or changed on its own screen. */
     fun changed(m: MessageSummary) {
-        val i = messages.indexOfFirst { it.id == m.id }
-        if (i >= 0) messages[i] = m
+        lists = lists.map { gl -> gl.copy(messages = gl.messages.map { if (it.id == m.id) m else it }) }
+        cache[cacheKey()] = lists
     }
 
-    fun removed(id: String) {
-        messages.removeAll { it.id == id }
+    fun removed(id: String) = removeLocal(id)
+
+    private fun removeLocal(id: String) {
+        lists = lists.map { gl ->
+            if (gl.messages.none { it.id == id }) gl else gl.copy(messages = gl.messages.filter { it.id != id }, total = maxOf(0, gl.total - 1))
+        }
     }
 
     fun sync(account: MailAccount) {

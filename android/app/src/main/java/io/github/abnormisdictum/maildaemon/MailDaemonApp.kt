@@ -20,6 +20,9 @@ class MailDaemonApp : Application() {
     lateinit var push: Push
         private set
 
+    /** New mail was notified; the open list updates its counts. */
+    val mailArrived = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
     /** For work that outlives a screen, such as registering for notifications. */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 

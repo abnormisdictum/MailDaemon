@@ -99,6 +99,8 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         private set
 
     init {
+        // A notification of new mail updates the list's counts, if it is open.
+        viewModelScope.launch { app.mailArrived.collect { mail?.newMail() } }
         api.onSignedOut = { viewModelScope.launch { signedOut("Your session ended. Sign in again.") } }
         viewModelScope.launch { start() }
     }
@@ -144,7 +146,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         } catch (e: ApiException) {
             ai = AiStatus()
         }
-        if (mail == null) mail = MailModel(api, viewModelScope) { notice = it }
+        if (mail == null) mail = MailModel(api, viewModelScope, store) { notice = it }
         stack.clear()
         stack.add(Screen.Mail)
         phase = Phase.Main
