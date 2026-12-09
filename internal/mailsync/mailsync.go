@@ -40,6 +40,10 @@ type Worker struct {
 	sem      chan struct{}
 	tokens   sync.Map // account id -> *sync.Mutex, serializes token refreshes
 
+	idleMu   sync.Mutex
+	watchers map[string]*watcher // account id -> its open IDLE connections (idle.go)
+	again    sync.Map            // account id -> struct{}: changed while a sync ran
+
 	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
 	MicrosoftAuthority string
 
@@ -54,7 +58,8 @@ type Worker struct {
 
 // New creates a worker.
 func New(log *slog.Logger, st *store.Store, set *settings.Service) *Worker {
-	return &Worker{log: log, store: st, settings: set, kick: make(chan struct{}, 1), sem: make(chan struct{}, concurrency)}
+	return &Worker{log: log, store: st, settings: set, kick: make(chan struct{}, 1), sem: make(chan struct{}, concurrency),
+		watchers: map[string]*watcher{}}
 }
 
 // Kick asks the worker to look for due accounts now.
@@ -71,6 +76,7 @@ func (w *Worker) Run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		w.schedule(ctx)
+		w.reconcileIdle(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -159,6 +165,10 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 		w.OnNewMail()
 	}
 	w.followUp(a.ID)
+	if _, changed := w.again.LoadAndDelete(a.ID); changed {
+		// The server reported more while this sync ran.
+		w.requestAgain(a.ID)
+	}
 	w.log.Info("mail sync finished", "account", a.ID, "protocol", a.InProtocol, "new", stats.stored,
 		"skipped", stats.skipped, "seconds", int(time.Since(start).Seconds()), "error", status)
 }

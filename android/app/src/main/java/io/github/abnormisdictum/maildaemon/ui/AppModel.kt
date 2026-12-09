@@ -88,6 +88,16 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         store.wallpaperColors = t.wallpaper
     }
 
+    /** What swiping a message in the list does. */
+    var swipe by mutableStateOf(SwipeSettings(SwipeAction.of(store.swipeRight, SwipeAction.Read), SwipeAction.of(store.swipeLeft, SwipeAction.Archive)))
+        private set
+
+    fun changeSwipe(s: SwipeSettings) {
+        swipe = s
+        store.swipeRight = s.right.key
+        store.swipeLeft = s.left.key
+    }
+
     /** A message to tell the user, shown as a snackbar. */
     var notice by mutableStateOf<String?>(null)
 

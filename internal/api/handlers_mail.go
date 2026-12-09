@@ -71,6 +71,7 @@ type accountRequest struct {
 	AuthMethod          string  `json:"auth_method"`   // "password" (default) or "oauth_microsoft"
 	OAuthFlowID         string  `json:"oauth_flow_id"` // a completed Microsoft sign-in
 	SaveSentToServer    bool    `json:"save_sent_to_server"`
+	IdleMode            string  `json:"idle_mode"`  // "off", "inbox" (default) or "all"
 	AccountID           string  `json:"account_id"` // test only: use this account's stored credentials
 }
 
@@ -134,6 +135,16 @@ func (req *accountRequest) apply(a *store.MailAccount) (inPass, smtpPass *string
 		return nil, nil, badRequest("auth_method", "Choose password or Microsoft sign-in.")
 	}
 	a.SaveSentToServer = req.SaveSentToServer && a.InProtocol == "imap"
+	switch req.IdleMode {
+	case "off", "inbox", "all":
+		a.IdleMode = req.IdleMode
+	case "":
+		if a.IdleMode == "" {
+			a.IdleMode = "inbox"
+		}
+	default:
+		return nil, nil, badRequest("idle_mode", "Choose off, the inbox only, or every folder.")
+	}
 	for field, pw := range map[string]*string{"in_password": req.InPassword, "smtp_password": req.SMTPPassword} {
 		if pw != nil && len(*pw) > 1024 {
 			return nil, nil, badRequest(field, "The password is too long.")
@@ -171,6 +182,9 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}); err != nil {
 		return err
+	}
+	for i := range list {
+		list[i].IdleStatus = s.sync.IdleStatus(list[i].ID)
 	}
 	writeJSON(w, http.StatusOK, list)
 	return nil

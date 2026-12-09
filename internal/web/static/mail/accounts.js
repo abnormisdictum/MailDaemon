@@ -68,6 +68,9 @@ export function accountEditor(ctx) {
             min: 1, max: 1440, value: a?.sync_interval_minutes || 5 }),
           field({ label: "Check automatically", name: "sync_enabled", type: "checkbox", value: a ? a.sync_enabled : true,
             help: "When off, mail is downloaded only when you press Sync." })),
+        field({ label: "Instant delivery (IMAP IDLE)", name: "idle_mode", type: "select", value: a?.idle_mode || "inbox",
+          options: [["inbox", "Watch the inbox: new mail arrives at once"], ["all", "Watch every folder (one connection each, at most 10)"], ["off", "Off: only check on the schedule above"]],
+          help: (a?.idle_status ? a.idle_status + " " : "") + "IMAP only. MailDaemon keeps a connection open and the mail server tells it the moment something arrives, so you do not wait for the next check. Watching every folder needs one open connection per folder; some providers allow only about 10 to 15 connections per mailbox." }),
         h("p", { class: "muted small mb" }, "Downloading never changes anything on the server. Marking as read or unread, moving, and deleting with “and the server” are applied there."),
         a?.pending_changes ? h("div", { class: "banner" },
           h("p", null, `${a.pending_changes} change(s) are waiting to be applied on the server.` +
@@ -95,6 +98,7 @@ export function accountEditor(ctx) {
       const syncSame = () => {
         creds.hidden = sameBox.checked || isMS();
         form.querySelectorAll(".pw-field").forEach((x) => { x.hidden = isMS(); });
+        el.idle_mode.disabled = el.in_protocol.value !== "imap";
         el.save_sent_to_server.disabled = el.in_protocol.value !== "imap";
         if (el.save_sent_to_server.disabled) el.save_sent_to_server.checked = false;
       };
@@ -187,7 +191,7 @@ export function accountEditor(ctx) {
       smtp_username: same ? el.in_username.value : el.smtp_username.value,
       smtp_password: same ? (el.in_password.value || null) : (el.smtp_password.value || null),
       sync_interval_minutes: Number(el.sync_interval_minutes.value), sync_enabled: el.sync_enabled.checked,
-      auth_method: el.auth_method.value, oauth_flow_id: flowID || "", save_sent_to_server: el.save_sent_to_server.checked,
+      auth_method: el.auth_method.value, oauth_flow_id: flowID || "", save_sent_to_server: el.save_sent_to_server.checked, idle_mode: el.idle_mode.value,
       account_id: a ? a.id : undefined,
     };
   }

@@ -363,6 +363,32 @@ private fun SelectionBar(mail: MailModel, ask: (Ask) -> Unit) {
 @Composable
 private fun MessageList(m: AppModel, mail: MailModel) {
     val state = rememberLazyListState()
+    var deleting by remember { mutableStateOf<MessageSummary?>(null) }
+    val swiped: (SwipeAction, MessageSummary) -> Unit = { action, msg ->
+        val ids = Target.Ids(listOf(msg.id))
+        fun moveTo(role: String, name: String) {
+            val box = mail.mailboxes.firstOrNull { it.accountId == msg.accountId && it.role == role }
+            when {
+                box == null -> m.notice = "This account has no $name folder."
+                box.id == msg.mailboxId -> m.notice = "The message is already in $name."
+                else -> mail.apply(ids, MailAction("move", mailboxId = box.id))
+            }
+        }
+        when (action) {
+            SwipeAction.None -> {}
+            SwipeAction.Read -> mail.apply(ids, MailAction(if (msg.seen) "unseen" else "seen"))
+            SwipeAction.Star -> mail.apply(ids, MailAction(if (msg.starred) "unstar" else "star"))
+            SwipeAction.Archive -> moveTo("archive", "Archive")
+            SwipeAction.Junk -> moveTo("junk", "Junk")
+            SwipeAction.Delete -> deleting = msg
+        }
+    }
+    deleting?.let { msg ->
+        DeleteDialog(1, onDismiss = { deleting = null }) { fromServer ->
+            deleting = null
+            mail.apply(Target.Ids(listOf(msg.id)), MailAction("delete", fromServer = fromServer))
+        }
+    }
     val lists = mail.lists
     val grouped = lists.size > 1 || lists.firstOrNull()?.group != Group.All
     // One plain list loads more by itself at its end; groups have a button each.
@@ -396,13 +422,15 @@ private fun MessageList(m: AppModel, mail: MailModel) {
             }
             if (!open) continue
             items(gl.messages, key = { "${g.name}-${it.id}" }) { msg ->
-                MessageRow(
-                    msg,
-                    selected = mail.allMatching || msg.id in mail.selected,
-                    onClick = { if (mail.selecting) mail.toggle(msg.id) else m.navigate(Screen.Message(msg.id)) },
-                    onLongClick = { mail.toggle(msg.id) },
-                    onStar = { mail.apply(Target.Ids(listOf(msg.id)), MailAction(if (msg.starred) "unstar" else "star")) },
-                )
+                SwipeRow(msg, m.swipe, enabled = !mail.selecting, onAction = { swiped(it, msg) }) {
+                    MessageRow(
+                        msg,
+                        selected = mail.allMatching || msg.id in mail.selected,
+                        onClick = { if (mail.selecting) mail.toggle(msg.id) else m.navigate(Screen.Message(msg.id)) },
+                        onLongClick = { mail.toggle(msg.id) },
+                        onStar = { mail.apply(Target.Ids(listOf(msg.id)), MailAction(if (msg.starred) "unstar" else "star")) },
+                    )
+                }
                 HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             }
             if (mail.loadingMore == g || (gl.messages.isEmpty() && gl.total > 0)) {

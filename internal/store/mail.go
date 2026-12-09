@@ -39,6 +39,8 @@ type MailAccount struct {
 	SyncEnabled         bool       `json:"sync_enabled"`
 	SyncIntervalMinutes int        `json:"sync_interval_minutes"`
 	SyncRequested       bool       `json:"sync_requested"`
+	IdleStatus          string     `json:"idle_status"` // whether mail arrives instantly, in words (filled in by the API)
+	IdleMode            string     `json:"idle_mode"`   // "off", "inbox" or "all": which folders are kept open for instant delivery (IMAP IDLE)
 	LastSyncAt          *time.Time `json:"last_sync_at"`
 	LastSyncOKAt        *time.Time `json:"last_sync_ok_at"`
 	LastSyncError       string     `json:"last_sync_error"`
@@ -66,7 +68,7 @@ const accountCols = `a.id, a.tenant_id, a.user_id, a.name, a.sender_name, a.emai
 	a.in_security, a.in_username, a.in_password, a.smtp_host, a.smtp_port, a.smtp_security, a.smtp_username,
 	a.smtp_password, a.sync_enabled, a.sync_interval_minutes, a.sync_requested, a.last_sync_at, a.last_sync_ok_at,
 	a.last_sync_error, a.created_at, a.auth_method, a.oauth_refresh_token, a.oauth_access_token, a.oauth_expires_at,
-	a.save_sent_to_server,
+	a.save_sent_to_server, a.idle_mode,
 	(SELECT count(*) FROM mail_ops o WHERE o.account_id = a.id),
 	coalesce((SELECT o.last_error FROM mail_ops o WHERE o.account_id = a.id AND o.last_error <> '' ORDER BY o.id DESC LIMIT 1), ''),
 	EXISTS (SELECT 1 FROM mail_ops o WHERE o.account_id = a.id AND o.next_attempt_at <= now() + interval '1 minute')`
@@ -77,7 +79,7 @@ func scanAccount(row interface{ Scan(...any) error }) (*MailAccount, error) {
 		&a.InPort, &a.InSecurity, &a.InUsername, &a.InPassword, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
 		&a.SMTPUsername, &a.SMTPPassword, &a.SyncEnabled, &a.SyncIntervalMinutes, &a.SyncRequested,
 		&a.LastSyncAt, &a.LastSyncOKAt, &a.LastSyncError, &a.CreatedAt, &a.AuthMethod, &a.OAuthRefreshToken,
-		&a.OAuthAccessToken, &a.OAuthExpiresAt, &a.SaveSentToServer, &a.PendingChanges, &a.PendingChangesError, &a.ChangesDueSoon)
+		&a.OAuthAccessToken, &a.OAuthExpiresAt, &a.SaveSentToServer, &a.IdleMode, &a.PendingChanges, &a.PendingChangesError, &a.ChangesDueSoon)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -89,15 +91,18 @@ func (t *Tx) CreateMailAccount(a *MailAccount) error {
 	if a.AuthMethod == "" {
 		a.AuthMethod = "password"
 	}
+	if a.IdleMode == "" {
+		a.IdleMode = "inbox"
+	}
 	return mapErr(t.queryRow(`INSERT INTO mail_accounts (id, tenant_id, user_id, name, sender_name, email,
 		in_protocol, in_host, in_port, in_security, in_username, in_password,
 		smtp_host, smtp_port, smtp_security, smtp_username, smtp_password, sync_enabled, sync_interval_minutes,
-		auth_method, oauth_refresh_token, oauth_access_token, oauth_expires_at, save_sent_to_server)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING created_at`,
+		auth_method, oauth_refresh_token, oauth_access_token, oauth_expires_at, save_sent_to_server, idle_mode)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25) RETURNING created_at`,
 		a.ID, a.TenantID, a.UserID, a.Name, a.SenderName, a.Email, a.InProtocol, a.InHost, a.InPort, a.InSecurity,
 		a.InUsername, a.InPassword, a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.SMTPUsername, a.SMTPPassword,
 		a.SyncEnabled, a.SyncIntervalMinutes, a.AuthMethod, a.OAuthRefreshToken, a.OAuthAccessToken, a.OAuthExpiresAt,
-		a.SaveSentToServer).Scan(&a.CreatedAt))
+		a.SaveSentToServer, a.IdleMode).Scan(&a.CreatedAt))
 }
 
 // UpdateMailAccount saves every editable field of a and requests a sync.
@@ -105,12 +110,12 @@ func (t *Tx) UpdateMailAccount(a *MailAccount) error {
 	return mustAffect(t.exec(`UPDATE mail_accounts SET name=$2, sender_name=$3, email=$4, in_protocol=$5,
 		in_host=$6, in_port=$7, in_security=$8, in_username=$9, in_password=$10, smtp_host=$11, smtp_port=$12,
 		smtp_security=$13, smtp_username=$14, smtp_password=$15, sync_enabled=$16, sync_interval_minutes=$17,
-		auth_method=$18, oauth_refresh_token=$19, oauth_access_token=$20, oauth_expires_at=$21, save_sent_to_server=$22,
+		auth_method=$18, oauth_refresh_token=$19, oauth_access_token=$20, oauth_expires_at=$21, save_sent_to_server=$22, idle_mode=$23,
 		sync_requested=true, last_sync_error='' WHERE id=$1`,
 		a.ID, a.Name, a.SenderName, a.Email, a.InProtocol, a.InHost, a.InPort, a.InSecurity, a.InUsername,
 		a.InPassword, a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.SMTPUsername, a.SMTPPassword,
 		a.SyncEnabled, a.SyncIntervalMinutes, a.AuthMethod, a.OAuthRefreshToken, a.OAuthAccessToken, a.OAuthExpiresAt,
-		a.SaveSentToServer))
+		a.SaveSentToServer, a.IdleMode))
 }
 
 // SetOAuthTokens stores refreshed (sealed) tokens.
@@ -149,6 +154,17 @@ func (t *Tx) DueMailAccounts() ([]MailAccount, error) {
 			AND (u.tenant_id = a.tenant_id OR EXISTS (SELECT 1 FROM admin_memberships m
 				WHERE m.user_id = u.id AND m.tenant_id = a.tenant_id)))
 		ORDER BY a.sync_requested DESC, a.last_sync_at NULLS FIRST LIMIT 50`)
+}
+
+// IdleMailAccounts lists the IMAP accounts that should be kept open for
+// instant delivery: the same accounts that may sync at all.
+func (t *Tx) IdleMailAccounts() ([]MailAccount, error) {
+	return t.accounts(`SELECT ` + accountCols + ` FROM mail_accounts a WHERE a.sync_enabled AND a.idle_mode <> 'off'
+		AND a.in_protocol = 'imap'
+		AND EXISTS (SELECT 1 FROM users u JOIN tenants t ON t.id = a.tenant_id
+			WHERE u.id = a.user_id AND NOT u.disabled AND NOT t.disabled
+			AND (u.tenant_id = a.tenant_id OR EXISTS (SELECT 1 FROM admin_memberships m
+				WHERE m.user_id = u.id AND m.tenant_id = a.tenant_id)))`)
 }
 
 func (t *Tx) accounts(q string, args ...any) ([]MailAccount, error) {

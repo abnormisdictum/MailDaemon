@@ -16,6 +16,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -84,6 +86,7 @@ class AppTest {
                 val url = request.url
                 val path = url.encodedPath.removePrefix("/api/v1")
                 requests += "${request.method} $path?${url.encodedQuery.orEmpty()}"
+                if (path == "/mail/messages/bulk") requests += "BODY " + request.body.utf8()
                 return when {
                     path == "/bootstrap" -> json("""{"setup_required":false,"instance_name":"Test server","sso":false}""")
                     path == "/auth/login" -> json("""{"mfa_required":false}""", "md_session=s1; Path=/; HttpOnly")
@@ -91,7 +94,8 @@ class AppTest {
                     path == "/mail/accounts" -> json("""[{"id":"a1","name":"Work","email":"work@x.test"},{"id":"a2","name":"Home","email":"home@x.test"}]""")
                     path == "/mail/mailboxes" -> json(
                         """[{"id":"b1","account_id":"a1","name":"INBOX","role":"inbox","total":8,"unseen":3},
-                            {"id":"b2","account_id":"a2","name":"INBOX","role":"inbox","total":0,"unseen":0}]""",
+                            {"id":"b2","account_id":"a2","name":"INBOX","role":"inbox","total":0,"unseen":0},
+                            {"id":"b3","account_id":"a1","name":"Archive","role":"archive","total":0,"unseen":0}]""",
                     )
                     path == "/mail/tags" -> json("[]")
                     path == "/ai/status" -> json("""{"available":false}""")
@@ -293,5 +297,39 @@ class AppTest {
         shot("6-reply-from-notification")
         until("notification gone after reply") { noteActions().isEmpty() }
         scenario.close()
+    }
+
+    private fun bodies() = requests.filter { it.startsWith("BODY ") }
+
+    @Test
+    fun swipeActionsDoWhatSettingsSay() {
+        // Defaults: right marks as read, left archives.
+        val scenario = signIn()
+        compose.onNodeWithTag("swipe-o2", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        until("archive request") { bodies().any { it.contains("\"type\":\"move\"") && it.contains("\"mailbox_id\":\"b3\"") && it.contains("o2") } }
+        compose.onNodeWithTag("swipe-o3", useUnmergedTree = true).performTouchInput { swipeRight() }
+        until("read request") { bodies().any { it.contains("\"type\":\"seen\"") && it.contains("o3") } }
+        shot("7-after-swipes")
+        scenario.close()
+
+        // Changed in Settings: right stars, left deletes (after asking).
+        requests.clear()
+        context.getSharedPreferences("maildaemon", 0).edit().putString("swipe_right", "star").putString("swipe_left", "delete").commit()
+        val again = signInAgain()
+        compose.onNodeWithTag("swipe-o4", useUnmergedTree = true).performTouchInput { swipeRight() }
+        until("star request") { bodies().any { it.contains("\"type\":\"star\"") && it.contains("o4") } }
+        compose.onNodeWithTag("swipe-o5", useUnmergedTree = true).performTouchInput { swipeLeft() }
+        waitFor("Delete this message?")
+        assertTrue("nothing is deleted before the user chooses", bodies().none { it.contains("\"type\":\"delete\"") })
+        compose.onNode(hasText("Delete here") and hasClickAction()).performClick()
+        until("delete request") { bodies().any { it.contains("\"type\":\"delete\"") && it.contains("\"from_server\":false") && it.contains("o5") } }
+        again.close()
+    }
+
+    /** A second launch of the app, signed in by the session from the first. */
+    private fun signInAgain(): ActivityScenario<MainActivity> {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        until("list") { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        return scenario
     }
 }

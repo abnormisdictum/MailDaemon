@@ -83,6 +83,24 @@ type fakeIMAP struct {
 	nextUID     int
 	boxes       map[string]map[int]string          // folder -> uid -> raw
 	flags       map[string]map[int]map[string]bool // folder -> uid -> flags
+	events      map[string]chan string             // folder -> lines announced to a client that is idling there
+	noIdle      bool                               // do not announce the IDLE capability
+}
+
+// announce sends an untrusted-style update line (such as "* 3 EXISTS") to a
+// client idling in folder.
+func (f *fakeIMAP) announce(folder, line string) {
+	f.mu.Lock()
+	ch := f.events[folder]
+	if ch == nil {
+		ch = make(chan string, 16)
+		if f.events == nil {
+			f.events = map[string]chan string{}
+		}
+		f.events[folder] = ch
+	}
+	f.mu.Unlock()
+	ch <- line
 }
 
 func newFake(inbox map[int]string) *fakeIMAP {
@@ -139,7 +157,42 @@ func (f *fakeIMAP) handle(c net.Conn) {
 		msgs := f.boxes[box]
 		switch {
 		case cmd == "CAPABILITY":
-			fmt.Fprintf(c, "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n%s OK\r\n", tag)
+			caps := "IMAP4rev1 MOVE UIDPLUS"
+			if !f.noIdle {
+				caps += " IDLE"
+			}
+			fmt.Fprintf(c, "* CAPABILITY %s\r\n%s OK\r\n", caps, tag)
+		case cmd == "IDLE":
+			if f.events == nil {
+				f.events = map[string]chan string{}
+			}
+			if f.events[box] == nil {
+				f.events[box] = make(chan string, 16)
+			}
+			ch := f.events[box]
+			f.mu.Unlock()
+			fmt.Fprint(c, "+ idling\r\n")
+			done := make(chan struct{})
+			go func() {
+				for {
+					l, err := r.ReadString('\n')
+					if err != nil || strings.TrimSpace(l) == "DONE" {
+						close(done)
+						return
+					}
+				}
+			}()
+		wait:
+			for {
+				select {
+				case line := <-ch:
+					fmt.Fprintf(c, "%s\r\n", line)
+				case <-done:
+					break wait
+				}
+			}
+			f.mu.Lock()
+			fmt.Fprintf(c, "%s OK idle done\r\n", tag)
 		case strings.HasPrefix(cmd, "LOGIN "):
 			fmt.Fprintf(c, "%s OK\r\n", tag)
 		case strings.HasPrefix(cmd, "LIST "):

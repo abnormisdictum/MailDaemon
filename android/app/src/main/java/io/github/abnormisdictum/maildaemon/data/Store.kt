@@ -121,6 +121,15 @@ class AppStore(context: Context) {
         get() = prefs.getString("theme_mode", "system") ?: "system"
         set(v) = prefs.edit().putString("theme_mode", v).apply()
 
+    /** What swiping a message in the list does: "read", "star", "archive", "junk", "delete" or "none". */
+    var swipeRight: String
+        get() = prefs.getString("swipe_right", "read") ?: "read"
+        set(v) = prefs.edit().putString("swipe_right", v).apply()
+
+    var swipeLeft: String
+        get() = prefs.getString("swipe_left", "archive") ?: "archive"
+        set(v) = prefs.edit().putString("swipe_left", v).apply()
+
     var accent: String
         get() = prefs.getString("accent", "") ?: ""
         set(v) = prefs.edit().putString("accent", v).apply()

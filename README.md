@@ -254,6 +254,12 @@ mail work:
 - Ask AI, with proposals to apply or cancel; AI summaries; rules, with
   preview and run; notification and automatic-tagging settings.
 
+Swipe actions: swiping a message in the list does what you choose in
+Settings → Swipe actions, separately for right and left: mark as read or
+unread, star, archive, move to junk, delete (which asks whether to delete in
+MailDaemon only or on the mail server too), or nothing. Right marks as read
+and left archives until you change it.
+
 Mail accounts, security and administration stay in the web app.
 
 The app keeps its session cookie encrypted with a key in the Android
@@ -607,6 +613,19 @@ their existing accounts:
   only the messages not already stored from another folder (compared by
   content), so mail that is only in "All Mail" (archived) is kept without
   storing everything twice.
+- **Instant delivery (IMAP IDLE):** for IMAP accounts MailDaemon keeps a
+  connection open and the mail server announces new mail the moment it
+  arrives, so you do not wait for the next scheduled check. The account's
+  setting *Instant delivery* chooses what is watched: the inbox (the
+  default), every folder (one open connection each, at most 10, the inbox
+  first, then junk, then the rest by name; All Mail, drafts and starred
+  views are left out), or nothing. The connection only listens: a change
+  starts the same sync as the schedule, which keeps running as a safety net.
+  Connections are renewed every 25 minutes, reconnected with a growing pause
+  when they fail (with a catch-up sync), and Microsoft sign-ins get a fresh
+  token each time. Servers without IDLE, and POP3, use the schedule; the
+  account's settings say which applies. Some providers allow only about 10 to
+  15 connections per mailbox, which is why watching every folder is optional.
 - **Sending:** through each account's own SMTP server.
 - **Deleted on the server:** messages deleted on the server are kept in
   MailDaemon.

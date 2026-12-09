@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -798,4 +799,62 @@ func asString(v any) string {
 		return string(s)
 	}
 	return ""
+}
+
+// Idle waits in the opened mailbox (IMAP IDLE, RFC 2177) until the server
+// reports a change (new mail, a removed message or changed flags), ctx ends
+// or maxWait passes, and then ends the IDLE. Servers drop connections idle
+// for about half an hour, so maxWait should be shorter, and the connection's
+// read timeout (Dialer.IdleTimeout) longer. It reports whether the server
+// announced a change.
+func (c *IMAP) Idle(ctx context.Context, maxWait time.Duration) (changed bool, err error) {
+	if !c.caps["IDLE"] {
+		return false, ErrUnsupported
+	}
+	c.tag++
+	tag := "a" + strconv.Itoa(c.tag)
+	if _, err := c.conn.Write([]byte(tag + " IDLE\r\n")); err != nil {
+		return false, err
+	}
+	for { // the server's "+ idling"
+		r, err := c.read()
+		if err != nil {
+			return false, err
+		}
+		if r.tag == "+" {
+			break
+		}
+		if r.tag == tag {
+			return false, fmt.Errorf("server said %s: %s", r.kind, r.text)
+		}
+	}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_, _ = c.conn.Write([]byte("DONE\r\n"))
+			// The server has a few seconds to answer.
+			_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		})
+	}
+	timer := time.AfterFunc(maxWait, stop)
+	defer timer.Stop()
+	defer context.AfterFunc(ctx, stop)()
+	for {
+		r, err := c.read()
+		if err != nil {
+			return changed, err
+		}
+		switch {
+		case r.tag == tag:
+			if r.kind != "OK" {
+				return changed, fmt.Errorf("server said %s: %s", r.kind, r.text)
+			}
+			return changed, nil
+		case r.tag == "*" && r.kind == "BYE":
+			return changed, fmt.Errorf("server closed the connection: %s", r.text)
+		case r.tag == "*" && (r.kind == "EXISTS" || r.kind == "EXPUNGE" || r.kind == "FETCH" || r.kind == "VANISHED"):
+			changed = true
+			stop() // the caller syncs; IDLE starts again afterwards
+		}
+	}
 }

@@ -213,6 +213,10 @@ fun SettingsScreen(m: AppModel) {
             AppearanceSettings(m.theme) { m.changeTheme(it) }
 
             HorizontalDivider(Modifier.padding(top = 16.dp))
+            Section("Swipe actions")
+            SwipeSettingsCard(m.swipe) { m.changeSwipe(it) }
+
+            HorizontalDivider(Modifier.padding(top = 16.dp))
             Section("About")
             Text("MailDaemon for Android ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
             Text(" ", Modifier.padding(bottom = 32.dp))
