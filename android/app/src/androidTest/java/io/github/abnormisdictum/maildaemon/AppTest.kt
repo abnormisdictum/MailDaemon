@@ -198,7 +198,7 @@ class AppTest {
         var web: WebView? = null
         until("webview", 20_000) {
             scenario.onActivity { web = findWebView(it.window.decorView) }
-            val w = web ?: return@waitUntil false
+            val w = web ?: return@until false
             var ready = false
             InstrumentationRegistry.getInstrumentation().runOnMainSync { ready = w.progress == 100 && w.contentHeight > 0 }
             ready
