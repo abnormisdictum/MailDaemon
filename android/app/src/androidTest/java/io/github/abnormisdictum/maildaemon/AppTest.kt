@@ -160,7 +160,7 @@ class AppTest {
         compose.onNode(hasSetTextAction() and hasText("Email")).performTextInput("pat@x.test")
         compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("secret password")
         compose.onNode(hasText("Sign in") and hasClickAction()).performClick()
-        until("list") { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred")).fetchSemanticsNodes().isNotEmpty() }
+        until("list") { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         return scenario
     }
 
@@ -169,20 +169,20 @@ class AppTest {
         signIn()
         compose.waitForIdle()
         shot("1-all-mail")
-        assertEquals("2", text(compose.onNodeWithTag("count-Starred")))
-        assertEquals("1", text(compose.onNodeWithTag("count-Important")))
-        assertEquals("5", text(compose.onNodeWithTag("count-Other")))
+        assertEquals("2", text(compose.onNodeWithTag("count-Starred", useUnmergedTree = true)))
+        assertEquals("1", text(compose.onNodeWithTag("count-Important", useUnmergedTree = true)))
+        assertEquals("5", text(compose.onNodeWithTag("count-Other", useUnmergedTree = true)))
         val before = listRequests()
         assertEquals("one request per group", 4, before)
 
-        for (g in listOf("Starred", "Important", "Other")) compose.onNodeWithTag("group-$g").performClick()
+        for (g in listOf("Starred", "Important", "Other")) compose.onNodeWithTag("group-$g", useUnmergedTree = true).performClick()
         Thread.sleep(3000)
         compose.waitForIdle()
         shot("2-all-folded")
         assertEquals("folding groups must not ask the server again", before, listRequests())
-        assertEquals("2", text(compose.onNodeWithTag("count-Starred")))
-        assertEquals("1", text(compose.onNodeWithTag("count-Important")))
-        assertEquals("5", text(compose.onNodeWithTag("count-Other")))
+        assertEquals("2", text(compose.onNodeWithTag("count-Starred", useUnmergedTree = true)))
+        assertEquals("1", text(compose.onNodeWithTag("count-Important", useUnmergedTree = true)))
+        assertEquals("5", text(compose.onNodeWithTag("count-Other", useUnmergedTree = true)))
     }
 
     private fun findWebView(root: View): WebView? {
