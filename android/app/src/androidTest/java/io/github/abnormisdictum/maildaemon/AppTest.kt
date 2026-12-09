@@ -86,7 +86,7 @@ class AppTest {
                 val url = request.url
                 val path = url.encodedPath.removePrefix("/api/v1")
                 requests += "${request.method} $path?${url.encodedQuery.orEmpty()}"
-                if (path == "/mail/messages/bulk") requests += "BODY " + request.body.utf8()
+                if (path == "/mail/messages/bulk") requests += "BODY " + request.body?.utf8().orEmpty()
                 return when {
                     path == "/bootstrap" -> json("""{"setup_required":false,"instance_name":"Test server","sso":false}""")
                     path == "/auth/login" -> json("""{"mfa_required":false}""", "md_session=s1; Path=/; HttpOnly")
