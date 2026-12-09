@@ -25,7 +25,8 @@ type PushDevice struct {
 	Failures      int        `json:"failures"`
 	// TopicStatus says whether MailDaemon created the phone's topic on the
 	// gateway: "reserved", "open" (no credentials; the gateway must accept
-	// anyone's messages), "unsupported" (not ntfy) or "failed".
+	// anyone's messages), "shared" (a rule on the gateway covers it),
+	// "unsupported" (not ntfy) or "failed".
 	TopicStatus string `json:"topic_status"`
 	TopicNote   string `json:"topic_note"`
 }

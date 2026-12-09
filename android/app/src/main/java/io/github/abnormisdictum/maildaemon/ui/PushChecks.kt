@@ -173,7 +173,7 @@ fun PushChecks(
     val topicMark = when (p.topicStatus) {
         "reserved" -> Mark.Ok
         "failed" -> Mark.Warn
-        "open", "unsupported" -> Mark.Info
+        "open", "shared", "unsupported" -> Mark.Info
         else -> Mark.Wait
     }
     Check(

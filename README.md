@@ -351,9 +351,16 @@ With ntfy:
    `auth` parameter so the Web Push signature stays in the Authorization
    header. Removing the phone releases the topic.
 
+   The two ways do not mix: ntfy will not reserve a topic that an
+   access rule already covers, and `*:up*:write-only` covers every topic a
+   phone can pick. With that rule in place MailDaemon notes that the
+   server's rule applies, keeps publishing with its token, and notifications
+   still arrive. To have topics reserved instead, remove the rule.
+
    Each phone's entry tells whether MailDaemon created its topic. If it
-   could not, the entry says why: no token, the gateway is not ntfy, or ntfy
-   refused (for example, the user may not reserve topics).
+   could not, the entry says why: no token, the gateway is not ntfy, a
+   server rule already covers the topic, or ntfy refused (for example, the
+   user may not reserve topics).
 2. Install the ntfy app on the phone and point it at the same server
    (*Settings → Default server*). A UnifiedPush distributor chooses its
    server and topic itself; another app cannot set them.

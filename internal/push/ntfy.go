@@ -26,6 +26,11 @@ const (
 	TopicOpen        = "open"        // no token: the gateway must accept anyone's messages
 	TopicUnsupported = "unsupported" // not an ntfy server
 	TopicFailed      = "failed"      // reserving failed
+	// TopicShared: the gateway already has an access rule covering the topic
+	// (typically its administrator's auth-access rule for UnifiedPush topics,
+	// such as "*:up*:write-only"), so ntfy will not reserve it. MailDaemon
+	// still publishes with its token; the rule decides.
+	TopicShared = "shared"
 )
 
 var ntfyTopicRE = regexp.MustCompile(`^/([-_A-Za-z0-9]{1,64})$`)
@@ -113,7 +118,14 @@ func (c Config) Provision(ctx context.Context, endpoint string) (status, note st
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return TopicFailed, "The ntfy access token was refused by " + host + ", or its user may not reserve topics: " + ntfyError(resp)
 	case http.StatusConflict:
-		return TopicFailed, "Another ntfy user already owns this topic on " + host + ". Register the phone again to get a new topic."
+		// ntfy refuses a reservation when any other access rule matches the
+		// topic, and most often that is the server's own rule for UnifiedPush
+		// topics, which matches every topic the phone could pick. Registering
+		// again would not help, and notifications work under that rule.
+		return TopicShared, "An access rule on " + host + " already covers this topic (often the server's UnifiedPush rule, " +
+			`such as auth-access "*:up*:write-only"), so ntfy does not let MailDaemon reserve it. ` +
+			"MailDaemon sends to it with its token, and the server's rule decides whether it is accepted. " +
+			"To have topics reserved instead, remove that rule and give the token's user permission to reserve topics."
 	case http.StatusTooManyRequests:
 		return TopicFailed, "The ntfy user has reached its limit of reserved topics on " + host + ": " + ntfyError(resp)
 	default:
@@ -141,7 +153,7 @@ func (c Config) Unprovision(ctx context.Context, endpoint string) {
 // it from the auth parameter), so the Authorization header still carries
 // the VAPID signature.
 func (c Config) withToken(endpoint, status string) string {
-	if status != TopicReserved || c.NtfyToken == "" {
+	if (status != TopicReserved && status != TopicShared) || c.NtfyToken == "" {
 		return endpoint
 	}
 	u, err := url.Parse(endpoint)

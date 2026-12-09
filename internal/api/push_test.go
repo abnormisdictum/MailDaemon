@@ -36,6 +36,7 @@ type fakeGateway struct {
 	ntfy     bool
 	token    string
 	reserved map[string]string
+	rule     string // a topic prefix covered by an administrator's access rule
 }
 
 func newGateway(t *testing.T) *fakeGateway {
@@ -55,6 +56,11 @@ func newGateway(t *testing.T) *fakeGateway {
 			case r.Method == "POST" && r.URL.Path == "/v1/account/reservation":
 				var req struct{ Topic, Everyone string }
 				json.NewDecoder(r.Body).Decode(&req)
+				if g.rule != "" && strings.HasPrefix(req.Topic, g.rule) {
+					w.WriteHeader(http.StatusConflict)
+					w.Write([]byte(`{"code":40902,"http":409,"error":"conflict: access control entry for topic or topic pattern already exists"}`))
+					return
+				}
 				g.reserved[req.Topic] = req.Everyone
 				w.Write([]byte(`{"success":true}`))
 			case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/account/reservation/"):
@@ -373,6 +379,23 @@ func TestPushTopics(t *testing.T) {
 	if old || !cur {
 		t.Fatalf("new endpoint: reservations %v", gw.reserved)
 	}
+
+	// The gateway's own UnifiedPush rule covers every up* topic, so ntfy
+	// refuses the reservation: MailDaemon says so, keeps sending with its
+	// token, and does not ask the phone to register again.
+	gw.mu.Lock()
+	gw.rule = "up"
+	gw.mu.Unlock()
+	me.expect(200, "PUT", "/me/push/devices/"+d.ID, ph.register(gw.URL+"/upRuled66?up=1"), &d)
+	if d.TopicStatus != push.TopicShared || !strings.Contains(d.TopicNote, "already covers") || strings.Contains(d.TopicNote, "Register") {
+		t.Fatalf("server rule: %+v", d)
+	}
+	me.expect(200, "POST", "/me/push/devices/"+d.ID+"/test", nil, nil)
+	r, _ = gw.receive(t, ph)
+	if auth, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("auth")); string(auth) != "Bearer tk_secret" {
+		t.Fatalf("publish under a server rule: auth %q", auth)
+	}
+
 	me.expect(204, "DELETE", "/me/push/devices/"+d.ID, nil, nil)
 	gw.mu.Lock()
 	n := len(gw.reserved)
