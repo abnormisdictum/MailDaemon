@@ -29,9 +29,20 @@ android {
         targetSdk = 36
         versionCode = (System.getenv("MD_VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("MD_VERSION_NAME") ?: "0.1.0-dev"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
+        // A fixed debug key, kept in the repository (it protects nothing), so
+        // that every build's debug APK installs as an update of the last one.
+        // Android's default debug key is made anew on each CI machine, and an
+        // APK signed with another key cannot replace the installed app.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (storeFilePath != null) {
             create("release") {
                 storeFile = file(storeFilePath)
@@ -121,4 +132,10 @@ dependencies {
     implementation(libs.unifiedpush.connector)
 
     testImplementation(libs.junit)
+
+    androidTestImplementation(platform(libs.compose.bom))
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
+    androidTestImplementation(libs.compose.ui.test.junit4)
+    androidTestImplementation(libs.mockwebserver)
 }

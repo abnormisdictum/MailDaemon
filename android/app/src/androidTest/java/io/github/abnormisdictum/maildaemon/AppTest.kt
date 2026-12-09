@@ -1,0 +1,213 @@
+package io.github.abnormisdictum.maildaemon
+
+import android.graphics.Bitmap
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * The app against a fake MailDaemon server on the phone itself: the list's
+ * group counts must come from the server and stay put when groups are
+ * folded, and a long HTML message must scroll to its end. Screenshots go
+ * to the app's external files (shots/), which CI keeps.
+ */
+@RunWith(AndroidJUnit4::class)
+class AppTest {
+    @get:Rule
+    val compose = createEmptyComposeRule()
+
+    private val server = MockWebServer()
+    private val requests = CopyOnWriteArrayList<String>()
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private fun json(body: String, cookie: String? = null): MockResponse {
+        val b = MockResponse.Builder().code(200).setHeader("Content-Type", "application/json").body(body)
+        if (cookie != null) b.setHeader("Set-Cookie", cookie)
+        return b.build()
+    }
+
+    private fun msg(id: String, subject: String, starred: Boolean = false, importance: Int = 0, box: String = "b1") =
+        """{"id":"$id","account_id":"a1","mailbox_id":"$box","subject":"$subject","from_name":"Klarna","from_address":"noreply@klarna.example",
+            "date":"2026-12-07T10:00:00Z","snippet":"A short preview","seen":false,"starred":$starred,"importance":$importance,"tags":[]}"""
+
+    private fun list(total: Int, vararg msgs: String) = json("""{"messages":[${msgs.joinToString(",")}],"next":"","total":$total}""")
+
+    private val tallHtml: String = buildString {
+        append("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">")
+        // The message's own styles fight scrolling, as real newsletters do.
+        append("<style>html,body{height:100%!important;margin:0} body{overflow:auto} .wrap{min-height:100vh;padding:20px}</style>")
+        append("<style>html:root{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:auto!important;overflow-x:auto!important}")
+        append("html:root>body{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;position:static!important}</style>")
+        append("</head><body style=\"height:100%\"><div class=\"wrap\"><h1>Payment in progress</h1>")
+        for (i in 0 until 80) append("<p>Order line $i: Husdata H66 gateway, 1 pc.</p>")
+        append("<p>END OF MESSAGE</p></div></body></html>")
+    }
+
+    @Before
+    fun start() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.url
+                val path = url.encodedPath.removePrefix("/api/v1")
+                requests += "${request.method} $path?${url.encodedQuery.orEmpty()}"
+                return when {
+                    path == "/bootstrap" -> json("""{"setup_required":false,"instance_name":"Test server","sso":false}""")
+                    path == "/auth/login" -> json("""{"mfa_required":false}""", "md_session=s1; Path=/; HttpOnly")
+                    path == "/me" -> json("""{"user":{"id":"u1","tenant_id":"t1","tenant_name":"Org","email":"pat@x.test","name":"Pat","role":"user"}}""")
+                    path == "/mail/accounts" -> json("""[{"id":"a1","name":"Work","email":"work@x.test"},{"id":"a2","name":"Home","email":"home@x.test"}]""")
+                    path == "/mail/mailboxes" -> json(
+                        """[{"id":"b1","account_id":"a1","name":"INBOX","role":"inbox","total":8,"unseen":3},
+                            {"id":"b2","account_id":"a2","name":"INBOX","role":"inbox","total":0,"unseen":0}]""",
+                    )
+                    path == "/mail/tags" -> json("[]")
+                    path == "/ai/status" -> json("""{"available":false}""")
+                    path == "/me/push" -> json("""{"available":false,"reason":"Off in this test."}""")
+                    path == "/mail/messages" -> when {
+                        url.queryParameter("mailbox") == "b2" -> list(0)
+                        url.queryParameter("starred") == "1" -> list(2, msg("s1", "Starred one", starred = true), msg("s2", "Starred two", starred = true))
+                        url.queryParameter("importance") == "1" -> list(1, msg("i1", "Important one", importance = 1))
+                        url.queryParameter("importance") == "-1" -> list(0)
+                        else -> list(5, msg("m-tall", "Payment in progress"), msg("o2", "Other two"), msg("o3", "Other three"),
+                            msg("o4", "Other four"), msg("o5", "Other five"))
+                    }
+                    path == "/mail/messages/m-tall" && request.method == "GET" -> json(
+                        """{"id":"m-tall","account_id":"a1","mailbox_id":"b1","subject":"Payment in progress","from_name":"Klarna",
+                            "from_address":"noreply@klarna.example","date":"2026-12-07T10:00:00Z","seen":true,"view":{"format":"html"},
+                            "text_body":"Payment in progress","addresses":[{"field":"to","name":"","address":"pat@x.test"}],"parts":[]}""",
+                    )
+                    path == "/mail/messages/m-tall/html" -> MockResponse.Builder().code(200).setHeader("Content-Type", "text/html; charset=utf-8").body(tallHtml).build()
+                    path.startsWith("/mail/messages/") -> json("{}")
+                    else -> MockResponse.Builder().code(404).setHeader("Content-Type", "application/problem+json")
+                        .body("""{"status":404,"title":"Not found"}""").build()
+                }
+            }
+        }
+        server.start()
+        context.getSharedPreferences("maildaemon", 0).edit().clear()
+            .putString("server_url", "http://127.0.0.1:${server.port}").putBoolean("allow_http", true)
+            .putStringSet("collapsed_groups", emptySet()).commit()
+    }
+
+    @After
+    fun stop() {
+        server.close()
+    }
+
+    private fun shot(name: String) {
+        val bmp: Bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
+        val dir = File(context.getExternalFilesDir(null), "shots").apply { mkdirs() }
+        File(dir, "$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    private fun waitFor(text: String, ms: Long = 15_000) {
+        compose.waitUntil(ms) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun text(node: SemanticsNodeInteraction): String =
+        node.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }.orEmpty()
+
+    private fun listRequests() = requests.count { it.startsWith("GET /mail/messages?") }
+
+    private fun signIn(): ActivityScenario<MainActivity> {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitFor("Sign in")
+        compose.onNode(hasSetTextAction() and hasText("Email")).performTextInput("pat@x.test")
+        compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("secret password")
+        compose.onNode(hasText("Sign in") and hasClickAction()).performClick()
+        compose.waitUntil(15_000) { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred")).fetchSemanticsNodes().isNotEmpty() }
+        return scenario
+    }
+
+    @Test
+    fun groupCountsComeFromTheServerAndStayPut() {
+        signIn()
+        compose.waitForIdle()
+        shot("1-all-mail")
+        assertEquals("2", text(compose.onNodeWithTag("count-Starred")))
+        assertEquals("1", text(compose.onNodeWithTag("count-Important")))
+        assertEquals("5", text(compose.onNodeWithTag("count-Other")))
+        val before = listRequests()
+        assertEquals("one request per group", 4, before)
+
+        for (g in listOf("Starred", "Important", "Other")) compose.onNodeWithTag("group-$g").performClick()
+        Thread.sleep(3000)
+        compose.waitForIdle()
+        shot("2-all-folded")
+        assertEquals("folding groups must not ask the server again", before, listRequests())
+        assertEquals("2", text(compose.onNodeWithTag("count-Starred")))
+        assertEquals("1", text(compose.onNodeWithTag("count-Important")))
+        assertEquals("5", text(compose.onNodeWithTag("count-Other")))
+    }
+
+    private fun findWebView(root: View): WebView? {
+        if (root is WebView) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) findWebView(root.getChildAt(i))?.let { return it }
+        return null
+    }
+
+    @Test
+    fun longMessageScrollsToItsEnd() {
+        val scenario = signIn()
+        compose.onNodeWithText("Payment in progress").performClick()
+        var web: WebView? = null
+        compose.waitUntil(20_000) {
+            scenario.onActivity { web = findWebView(it.window.decorView) }
+            val w = web ?: return@waitUntil false
+            var ready = false
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { ready = w.progress == 100 && w.contentHeight > 0 }
+            ready
+        }
+        Thread.sleep(1000)
+        shot("3-message-top")
+        var canScroll = false
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { canScroll = web!!.canScrollVertically(1) }
+        assertTrue("a long message must be scrollable", canScroll)
+
+        // A finger swipe on the message scrolls it.
+        compose.onRoot().performTouchInput { swipeUp(startY = bottom - 200f, endY = top + 400f, durationMillis = 300) }
+        Thread.sleep(800)
+        var scrolled = 0
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { scrolled = web!!.scrollY }
+        shot("4-message-swiped")
+        assertTrue("swiping must scroll the message (scrollY $scrolled)", scrolled > 0)
+
+        // And it reaches the end.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { web!!.pageDown(true) }
+        Thread.sleep(800)
+        var atEnd = false
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { atEnd = !web!!.canScrollVertically(1) }
+        shot("5-message-end")
+        assertTrue("the end of the message must be reachable", atEnd)
+    }
+}

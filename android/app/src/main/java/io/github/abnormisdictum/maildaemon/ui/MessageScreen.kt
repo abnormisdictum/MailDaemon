@@ -424,6 +424,14 @@ private fun MailWebView(api: Api, server: String, path: String, modifier: Modifi
         modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
+                // Fill the space Compose gives it. Without this the WebView is
+                // laid out as tall as its content (wrap_content) and Compose
+                // cuts it off, so there is nothing left for it to scroll.
+                layoutParams = android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                isVerticalScrollBarEnabled = true
                 settings.javaScriptEnabled = false
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false

@@ -76,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -428,12 +429,12 @@ private fun MessageList(m: AppModel, mail: MailModel) {
 
 @Composable
 private fun GroupHeader(g: Group, count: Int, open: Boolean, onToggle: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, onClick = onToggle, modifier = Modifier.fillMaxWidth()) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, onClick = onToggle, modifier = Modifier.fillMaxWidth().testTag("group-${g.name}")) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, contentDescription = if (open) "Collapse" else "Expand", modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(g.title, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-            Text("$count", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("$count", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("count-${g.name}"))
         }
     }
 }

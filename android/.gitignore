@@ -8,3 +8,4 @@ keystore.properties
 *.iml
 captures/
 .kotlin/
+!app/debug.keystore
