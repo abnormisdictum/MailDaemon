@@ -209,6 +209,10 @@ fun SettingsScreen(m: AppModel) {
             }
 
             HorizontalDivider(Modifier.padding(top = 16.dp))
+            Section("Appearance")
+            AppearanceSettings(m.theme) { m.setTheme(it) }
+
+            HorizontalDivider(Modifier.padding(top = 16.dp))
             Section("About")
             Text("MailDaemon for Android ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
             Text(" ", Modifier.padding(bottom = 32.dp))

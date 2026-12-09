@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,7 @@ import io.github.abnormisdictum.maildaemon.ui.RuleEditScreen
 import io.github.abnormisdictum.maildaemon.ui.RulesScreen
 import io.github.abnormisdictum.maildaemon.ui.Screen
 import io.github.abnormisdictum.maildaemon.ui.ServerScreen
+import io.github.abnormisdictum.maildaemon.ui.isDark
 import io.github.abnormisdictum.maildaemon.ui.SettingsScreen
 
 class MainActivity : ComponentActivity() {
@@ -47,7 +49,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) handle(intent)
         setContent {
-            MailDaemonTheme {
+            MailDaemonTheme(model.theme) {
+                // Status and navigation bar icons follow the chosen theme, not only the system's.
+                val dark = isDark(model.theme)
+                LaunchedEffect(dark) {
+                    enableEdgeToEdge(
+                        statusBarStyle = if (dark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+                        navigationBarStyle = if (dark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                        else SystemBarStyle.light(LIGHT_SCRIM, DARK_SCRIM),
+                    )
+                }
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Root(model)
                 }
@@ -79,6 +91,8 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_MESSAGE = "message_id"
+        private val LIGHT_SCRIM = android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
+        private val DARK_SCRIM = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
     }
 }
 

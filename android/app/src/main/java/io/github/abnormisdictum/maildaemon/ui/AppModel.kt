@@ -77,6 +77,17 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     var mail by mutableStateOf<MailModel?>(null)
         private set
 
+    /** Light, dark or system, the accent colour, or the wallpaper's colours. */
+    var theme by mutableStateOf(ThemeSettings(store.themeMode, store.accent.ifEmpty { "Blue" }, store.wallpaperColors))
+        private set
+
+    fun setTheme(t: ThemeSettings) {
+        theme = t
+        store.themeMode = t.mode
+        store.accent = t.accent
+        store.wallpaperColors = t.wallpaper
+    }
+
     /** A message to tell the user, shown as a snackbar. */
     var notice by mutableStateOf<String?>(null)
 

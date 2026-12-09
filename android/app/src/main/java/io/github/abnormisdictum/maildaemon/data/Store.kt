@@ -97,6 +97,29 @@ class AppStore(context: Context) {
         get() = prefs.getString("push_fix", "") ?: ""
         set(v) = prefs.edit().putString("push_fix", v).apply()
 
+    /** Accounts whose folders are hidden in the folder list. */
+    var collapsedAccounts: Set<String>
+        get() = prefs.getStringSet("collapsed_accounts", emptySet())?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("collapsed_accounts", v).apply()
+
+    /** The tags are hidden in the folder list. */
+    var tagsCollapsed: Boolean
+        get() = prefs.getBoolean("tags_collapsed", false)
+        set(v) = prefs.edit().putBoolean("tags_collapsed", v).apply()
+
+    /** Appearance: "system", "light" or "dark"; an accent colour; or the wallpaper's colours. */
+    var themeMode: String
+        get() = prefs.getString("theme_mode", "system") ?: "system"
+        set(v) = prefs.edit().putString("theme_mode", v).apply()
+
+    var accent: String
+        get() = prefs.getString("accent", "") ?: ""
+        set(v) = prefs.edit().putString("accent", v).apply()
+
+    var wallpaperColors: Boolean
+        get() = prefs.getBoolean("wallpaper_colors", true)
+        set(v) = prefs.edit().putBoolean("wallpaper_colors", v).apply()
+
     /** The secret of a single sign-on in progress (see Api.ssoStart). */
     var ssoVerifier: String
         get() = prefs.getString("sso_verifier", "") ?: ""

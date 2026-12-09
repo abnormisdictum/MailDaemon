@@ -2,6 +2,7 @@ package io.github.abnormisdictum.maildaemon.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +16,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.AllInbox
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -75,6 +78,13 @@ private fun icon(role: String): ImageVector = when (role) {
 @Composable
 fun FolderDrawer(m: AppModel, mail: MailModel, close: () -> Unit) {
     var ask by remember { mutableStateOf<FolderAsk?>(null) }
+    // Collapsed accounts and tags, as in the web app; remembered on the phone.
+    var collapsed by remember { mutableStateOf(m.store.collapsedAccounts) }
+    var tagsCollapsed by remember { mutableStateOf(m.store.tagsCollapsed) }
+    fun toggle(id: String) {
+        collapsed = if (id in collapsed) collapsed - id else collapsed + id
+        m.store.collapsedAccounts = collapsed
+    }
     fun go(p: Place) {
         mail.open(p)
         close()
@@ -93,8 +103,15 @@ fun FolderDrawer(m: AppModel, mail: MailModel, close: () -> Unit) {
             }
             item { DrawerRow("All mail", Icons.Outlined.AllInbox, 0, mail.place == Place.All, 0, onClick = { go(Place.All) }) }
             for (a in mail.accounts) {
-                item(key = "a-" + a.id) { AccountHeader(a, onSync = { mail.sync(a) }, onNewFolder = { ask = FolderAsk.Create(a, null) }) }
-                items(mail.tree(a.id), key = { "b-" + it.first.id }) { (box, depth) ->
+                val open = a.id !in collapsed
+                val tree = mail.tree(a.id)
+                item(key = "a-" + a.id) {
+                    AccountHeader(
+                        a, open, unread = tree.sumOf { it.first.unseen },
+                        onToggle = { toggle(a.id) }, onSync = { mail.sync(a) }, onNewFolder = { ask = FolderAsk.Create(a, null) },
+                    )
+                }
+                if (open) items(tree, key = { "b-" + it.first.id }) { (box, depth) ->
                     FolderRow(
                         box, depth,
                         selected = mail.mailboxId == box.id,
@@ -105,11 +122,24 @@ fun FolderDrawer(m: AppModel, mail: MailModel, close: () -> Unit) {
                 }
             }
             if (mail.tags.isNotEmpty()) {
-                item {
+                item(key = "tags") {
                     HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                    Text("Tags", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(16.dp, 4.dp))
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
+                            .clickable { tagsCollapsed = !tagsCollapsed; m.store.tagsCollapsed = tagsCollapsed }
+                            .padding(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            if (tagsCollapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Filled.KeyboardArrowDown,
+                            contentDescription = if (tagsCollapsed) "Show the tags" else "Hide the tags",
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Tags", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                        if (tagsCollapsed) Text("${mail.tags.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                items(mail.tags, key = { "t-" + it.tag }) { t ->
+                if (!tagsCollapsed) items(mail.tags, key = { "t-" + it.tag }) { t ->
                     DrawerRow(t.tag, Icons.Outlined.LocalOffer, 0, (mail.place as? Place.Tag)?.tag == t.tag, t.count, onClick = { go(Place.Tag(t.tag)) })
                 }
             }
@@ -156,17 +186,28 @@ fun FolderDrawer(m: AppModel, mail: MailModel, close: () -> Unit) {
 }
 
 @Composable
-private fun AccountHeader(a: MailAccount, onSync: () -> Unit, onNewFolder: () -> Unit) {
+private fun AccountHeader(a: MailAccount, open: Boolean, unread: Int, onToggle: () -> Unit, onSync: () -> Unit, onNewFolder: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val problem = a.lastSyncError.ifBlank {
         if (a.pendingChanges > 0 && a.pendingChangesError.isNotBlank()) "${a.pendingChanges} change(s) waiting: ${a.pendingChangesError}" else ""
     }
     Column {
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
-        Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(a.name.ifBlank { a.email }, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (a.name.isNotBlank()) Text(a.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).clip(RoundedCornerShape(28.dp)).clickable(onClick = onToggle).padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    if (open) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = if (open) "Hide the folders of ${a.name.ifBlank { a.email }}" else "Show the folders of ${a.name.ifBlank { a.email }}",
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(a.name.ifBlank { a.email }, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (a.name.isNotBlank()) Text(a.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
+                if (!open && unread > 0) Text("$unread", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 4.dp))
             }
             IconButton(onClick = onSync) { Icon(Icons.Outlined.Sync, contentDescription = "Check for new mail") }
             Box {
