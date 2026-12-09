@@ -81,7 +81,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     var theme by mutableStateOf(ThemeSettings(store.themeMode, store.accent.ifEmpty { "Blue" }, store.wallpaperColors))
         private set
 
-    fun setTheme(t: ThemeSettings) {
+    fun changeTheme(t: ThemeSettings) {
         theme = t
         store.themeMode = t.mode
         store.accent = t.accent

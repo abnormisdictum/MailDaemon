@@ -210,7 +210,7 @@ fun SettingsScreen(m: AppModel) {
 
             HorizontalDivider(Modifier.padding(top = 16.dp))
             Section("Appearance")
-            AppearanceSettings(m.theme) { m.setTheme(it) }
+            AppearanceSettings(m.theme) { m.changeTheme(it) }
 
             HorizontalDivider(Modifier.padding(top = 16.dp))
             Section("About")
