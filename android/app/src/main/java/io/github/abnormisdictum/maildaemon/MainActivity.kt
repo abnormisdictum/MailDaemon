@@ -86,11 +86,22 @@ class MainActivity : ComponentActivity() {
             model.finishSso(data.getQueryParameter("code"), data.getQueryParameter("error"))
             return
         }
-        intent.getStringExtra(EXTRA_MESSAGE)?.let { model.openMessage(it) }
+        val id = intent.getStringExtra(EXTRA_MESSAGE) ?: return
+        if (intent.getBooleanExtra(EXTRA_REPLY, false)) {
+            // The Reply button: the reply opens ready to type, and the notification has done its work.
+            model.openReply(id)
+            io.github.abnormisdictum.maildaemon.push.Notifications.done(this, id)
+        } else {
+            model.openMessage(id)
+        }
+        // The same intent must not open the message again when the screen turns.
+        intent.removeExtra(EXTRA_MESSAGE)
+        intent.removeExtra(EXTRA_REPLY)
     }
 
     companion object {
         const val EXTRA_MESSAGE = "message_id"
+        const val EXTRA_REPLY = "reply"
         private val LIGHT_SCRIM = android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
         private val DARK_SCRIM = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
     }

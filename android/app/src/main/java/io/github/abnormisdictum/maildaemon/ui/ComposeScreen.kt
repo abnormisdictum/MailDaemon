@@ -46,6 +46,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -250,8 +254,17 @@ fun ComposeScreen(m: AppModel, mail: MailModel, mode: ComposeMode, sourceId: Str
             }
             Box(Modifier.padding(horizontal = 16.dp)) { ErrorText(error) }
             HorizontalDivider()
+            // A reply starts with the cursor above the quoted text and the keyboard up.
+            var bodyField by remember { mutableStateOf(TextFieldValue(d.body, TextRange(0))) }
+            if (bodyField.text != d.body) bodyField = TextFieldValue(d.body, TextRange(0))
+            val bodyFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                if (mode == ComposeMode.Reply || mode == ComposeMode.ReplyAll) {
+                    try { bodyFocus.requestFocus() } catch (_: IllegalStateException) {}
+                }
+            }
             TextField(
-                d.body, { draft = d.copy(body = it) },
+                bodyField, { bodyField = it; if (it.text != d.body) draft = d.copy(body = it.text) },
                 placeholder = { Text("Message") },
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
@@ -259,7 +272,7 @@ fun ComposeScreen(m: AppModel, mail: MailModel, mode: ComposeMode, sourceId: Str
                     focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp).focusRequester(bodyFocus),
             )
         }
     }

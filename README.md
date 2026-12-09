@@ -414,6 +414,18 @@ How it is protected:
 Each user's phones are listed under *Account → Phone notifications* in the
 web app, where they can be tested or removed.
 
+### Notification buttons
+
+Each mail notification on the Android app has **Reply**, **Mark as read** and
+**Delete**. Reply opens the app on a reply with the keyboard ready; Mark as
+read and Delete work without opening it, through the app's own session and
+only against your MailDaemon server. Android shows at most three buttons, so
+Delete first changes the notification into the question *Only in MailDaemon*
+(as the web app's Delete) or *Everywhere* (also on the mail server), with
+*Keep* to cancel. Deleting asks for the phone to be unlocked. Since Android 7
+the buttons are shown as text, not icons, and since Android 12 they appear
+when the notification is expanded.
+
 ## Platform administrators in organizations
 
 The platform administrator does not belong to any organization, so by

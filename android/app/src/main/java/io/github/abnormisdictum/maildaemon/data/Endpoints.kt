@@ -66,6 +66,10 @@ suspend fun Api.syncAccount(id: String) = call("POST", "/mail/accounts/$id/sync"
 
 suspend fun Api.setSeen(id: String, seen: Boolean) = call("PATCH", "/mail/messages/$id", jsonOf("seen" to seen))
 
+/** Deletes a message in MailDaemon, and on the mail server too if fromServer. */
+suspend fun Api.deleteMessage(id: String, fromServer: Boolean) =
+    call("DELETE", "/mail/messages/$id?from=" + if (fromServer) "server" else "maildaemon")
+
 /** Which messages an action applies to: some ids, or all matching a filter. */
 sealed class Target {
     data class Ids(val ids: List<String>) : Target()

@@ -51,6 +51,11 @@
             </intent-filter>
         </service>
 
+        <!-- The buttons of a mail notification that work without opening the app. -->
+        <receiver
+            android:name=".push.NotificationActionReceiver"
+            android:exported="false" />
+
         <!-- Opens downloaded attachments in other apps, read-only. -->
         <provider
             android:name="androidx.core.content.FileProvider"

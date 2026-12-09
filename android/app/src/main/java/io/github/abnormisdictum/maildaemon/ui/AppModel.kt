@@ -150,6 +150,8 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         stack.clear()
         stack.add(Screen.Mail)
         phase = Phase.Main
+        pendingReply?.let { openReply(it) }
+        pendingReply = null
         pendingMessage?.let { openMessage(it) }
         pendingMessage = null
         setUpPush()
@@ -322,6 +324,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     // ---- navigation ----
 
     private var pendingMessage: String? = null
+    private var pendingReply: String? = null
 
     fun navigate(s: Screen) {
         stack.add(s)
@@ -347,5 +350,15 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         }
         if ((screen as? Screen.Message)?.id == id) return
         stack.add(Screen.Message(id))
+    }
+
+    /** Opens a reply to a message, ready to be typed, from a notification's Reply button. */
+    fun openReply(id: String) {
+        if (phase != Phase.Main) {
+            pendingReply = id
+            return
+        }
+        if (screen !is Screen.Message || (screen as Screen.Message).id != id) stack.add(Screen.Message(id))
+        stack.add(Screen.Compose(ComposeMode.Reply, id))
     }
 }

@@ -19,7 +19,10 @@ import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import android.app.Notification
+import android.app.NotificationManager
 import androidx.test.core.app.ActivityScenario
+import io.github.abnormisdictum.maildaemon.push.Notifications
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import mockwebserver3.Dispatcher
@@ -105,6 +108,11 @@ class AppTest {
                         """{"id":"m-tall","account_id":"a1","mailbox_id":"b1","subject":"Payment in progress","from_name":"Klarna",
                             "from_address":"noreply@klarna.example","date":"2026-12-07T10:00:00Z","seen":true,"view":{"format":"html"},
                             "text_body":"Payment in progress","addresses":[{"field":"to","name":"","address":"pat@x.test"}],"parts":[]}""",
+                    )
+                    path == "/mail/messages/m-note" && request.method == "GET" -> json(
+                        """{"id":"m-note","account_id":"a1","mailbox_id":"b1","subject":"Hello","from_name":"Anna",
+                            "from_address":"anna@x.test","date":"2026-12-07T10:00:00Z","seen":false,"view":{"format":"text"},
+                            "text_body":"Hi Pat","addresses":[{"field":"to","name":"","address":"pat@x.test"}],"parts":[]}""",
                     )
                     path == "/mail/messages/m-tall/html" -> MockResponse.Builder().code(200).setHeader("Content-Type", "text/html; charset=utf-8").body(tallHtml).build()
                     path.startsWith("/mail/messages/") -> json("{}")
@@ -224,5 +232,66 @@ class AppTest {
         InstrumentationRegistry.getInstrumentation().runOnMainSync { atEnd = !web!!.canScrollVertically(1) }
         shot("5-message-end")
         assertTrue("the end of the message must be reachable", atEnd)
+    }
+
+    private fun noteActions(): List<Notification.Action> {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        val n = nm.activeNotifications.firstOrNull { it.id == Notifications.notificationId("m-note") } ?: return emptyList()
+        return n.notification.actions?.toList().orEmpty()
+    }
+
+    private fun press(title: String) {
+        val a = noteActions().firstOrNull { it.title.toString() == title } ?: error("no button $title in ${noteActions().map { it.title }}")
+        a.actionIntent.send()
+    }
+
+    @Test
+    fun notificationButtonsWork() {
+        InstrumentationRegistry.getInstrumentation().uiAutomation
+            .grantRuntimePermission(context.packageName, "android.permission.POST_NOTIFICATIONS")
+        val scenario = signIn()
+        val note = Notifications.MailNote("m-note", "Anna", "Hello", "Work", false)
+        Notifications.createChannels(context)
+        Notifications.post(context, note)
+        until("notification buttons") { noteActions().map { it.title.toString() } == listOf("Reply", "Mark as read", "Delete") }
+
+        // Mark as read patches the message and leaves the notification (it is cancelled when done).
+        press("Mark as read")
+        until("PATCH sent") { requests.any { it.startsWith("PATCH /mail/messages/m-note") } }
+        until("notification removed after read") { noteActions().isEmpty() }
+
+        // Delete asks where first; keeping changes nothing.
+        Notifications.post(context, note)
+        until("buttons again") { noteActions().size == 3 }
+        press("Delete")
+        until("question") { noteActions().map { it.title.toString() } == listOf("Only in MailDaemon", "Everywhere", "Keep") }
+        press("Keep")
+        until("back to the usual buttons") { noteActions().map { it.title.toString() } == listOf("Reply", "Mark as read", "Delete") }
+        assertTrue("keeping must not delete", requests.none { it.startsWith("DELETE") })
+
+        press("Delete")
+        until("question 2") { noteActions().size == 3 && noteActions()[1].title.toString() == "Everywhere" }
+        press("Only in MailDaemon")
+        until("DELETE here") { requests.any { it == "DELETE /mail/messages/m-note?from=maildaemon" } }
+        until("removed after delete") { noteActions().isEmpty() }
+
+        Notifications.post(context, note)
+        until("buttons 3") { noteActions().size == 3 }
+        press("Delete")
+        until("question 3") { noteActions().size == 3 && noteActions()[1].title.toString() == "Everywhere" }
+        press("Everywhere")
+        until("DELETE everywhere") { requests.any { it == "DELETE /mail/messages/m-note?from=server" } }
+
+        // Reply opens the app on a reply with the text field ready.
+        Notifications.post(context, note)
+        until("buttons 4") { noteActions().size == 3 }
+        press("Reply")
+        until("reply open") { compose.onAllNodes(hasText("Re: Hello")).fetchSemanticsNodes().isNotEmpty() }
+        until("body focused") {
+            compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Focused, true)).fetchSemanticsNodes().isNotEmpty()
+        }
+        shot("6-reply-from-notification")
+        until("notification gone after reply") { noteActions().isEmpty() }
+        scenario.close()
     }
 }
