@@ -130,9 +130,24 @@ class AppTest {
         File(dir, "$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun waitFor(text: String, ms: Long = 15_000) {
-        compose.waitUntil(ms) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
+    /** Waits for cond; on a timeout keeps a screenshot and says what the
+     * screen held and which requests the fake server saw. */
+    private fun until(step: String, ms: Long = 15_000, cond: () -> Boolean) {
+        try {
+            compose.waitUntil(ms, cond)
+        } catch (e: Throwable) {
+            shot("fail-$step")
+            val screen = runCatching {
+                compose.onAllNodes(SemanticsMatcher("any") { true }, useUnmergedTree = true).fetchSemanticsNodes()
+                    .mapNotNull { n -> n.config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } }
+                    .filter { it.isNotBlank() }.joinToString(" | ")
+            }.getOrDefault("(no compose content)")
+            throw AssertionError("Timed out at '$step'.\nScreen: $screen\nRequests: ${requests.joinToString("; ")}", e)
+        }
     }
+
+    private fun waitFor(text: String, ms: Long = 15_000) =
+        until("text $text", ms) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
 
     private fun text(node: SemanticsNodeInteraction): String =
         node.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }.orEmpty()
@@ -145,7 +160,7 @@ class AppTest {
         compose.onNode(hasSetTextAction() and hasText("Email")).performTextInput("pat@x.test")
         compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("secret password")
         compose.onNode(hasText("Sign in") and hasClickAction()).performClick()
-        compose.waitUntil(15_000) { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred")).fetchSemanticsNodes().isNotEmpty() }
+        until("list") { compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, "count-Starred")).fetchSemanticsNodes().isNotEmpty() }
         return scenario
     }
 
@@ -181,7 +196,7 @@ class AppTest {
         val scenario = signIn()
         compose.onNodeWithText("Payment in progress").performClick()
         var web: WebView? = null
-        compose.waitUntil(20_000) {
+        until("webview", 20_000) {
             scenario.onActivity { web = findWebView(it.window.decorView) }
             val w = web ?: return@waitUntil false
             var ready = false
