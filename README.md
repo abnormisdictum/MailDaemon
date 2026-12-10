@@ -876,3 +876,7 @@ by Pictogrammers, under the Apache License 2.0. Only the icons in use are
 embedded, as SVG paths in `internal/web/static/icons-data.js`, so the strict
 Content Security Policy (`'self'` only) stays as it is. To add one, see
 `tools/mdi-icons.py`.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE). Third-party components and their licenses are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
