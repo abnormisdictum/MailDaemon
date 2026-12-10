@@ -103,3 +103,72 @@ export function loadPref(key, fallback) {
 export function savePref(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* per-session only */ }
 }
+
+// ---- conversations ----
+
+const REPLY_PREFIX = /^\s*(re|fwd?|fw|aw|wg|sv|vs|antw|tr|rv)(\[\d+\])?\s*:\s*/i;
+
+// baseSubject is a subject without Re:/Fwd: prefixes, for matching a reply
+// to the message it answers.
+export function baseSubject(s) {
+  let t = s || "";
+  for (;;) {
+    const n = t.replace(REPLY_PREFIX, "");
+    if (n === t) break;
+    t = n;
+  }
+  return t.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+const isReply = (s) => REPLY_PREFIX.test(s || "");
+
+function messageIds(s) {
+  if (!s) return [];
+  const found = [...s.matchAll(/<([^<>\s]+)>/g)].map((m) => m[1].toLowerCase());
+  return found.length ? found : s.split(/\s+/).filter(Boolean).map((x) => x.toLowerCase());
+}
+
+// buildThreads groups messages into conversations, as mail programs do: two
+// messages naming the same message in their Message-ID, In-Reply-To or
+// References headers are in one thread, even when that message is not in the
+// list; and a reply with the same subject as another message of the account
+// joins it when the headers are missing. Each thread lists its messages in
+// the order of the list, and threads keep the order of their first message.
+export function buildThreads(list) {
+  const parent = list.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const union = (a, b) => { const x = find(a), y = find(b); if (x !== y) parent[Math.max(x, y)] = Math.min(x, y); };
+
+  const firstWith = new Map();
+  list.forEach((m, i) => {
+    const names = new Set([...messageIds(m.message_id), ...messageIds(m.in_reply_to), ...messageIds(m.references)]);
+    for (const n of names) {
+      if (firstWith.has(n)) union(i, firstWith.get(n)); else firstWith.set(n, i);
+    }
+  });
+
+  const bySubject = new Map();
+  list.forEach((m, i) => {
+    const key = baseSubject(m.subject);
+    if (!key) return;
+    const k = `${m.account_id}\u0000${key}`;
+    if (!bySubject.has(k)) bySubject.set(k, []);
+    bySubject.get(k).push(i);
+  });
+  for (const group of bySubject.values()) {
+    const replies = group.filter((i) => isReply(list[i].subject));
+    if (group.length < 2 || !replies.length) continue;
+    for (const r of replies) union(r, group[0]);
+    const original = group.find((i) => !isReply(list[i].subject));
+    if (original !== undefined) union(original, replies[0]);
+  }
+
+  const order = [];
+  const groups = new Map();
+  list.forEach((m, i) => {
+    const root = find(i);
+    if (!groups.has(root)) { groups.set(root, []); order.push(root); }
+    groups.get(root).push(m);
+  });
+  return order.map((r) => ({ messages: groups.get(r), head: groups.get(r)[0] }));
+}

@@ -3,7 +3,7 @@
 import { h, api, toast } from "../lib.js";
 import { icon, iconButton, menu, popover, onContext, onLongPress, contextMenu } from "../ui.js";
 import { importanceIcon } from "./actions.js";
-import { fmtShort, fmtSize, plural, sender, subjectOf, tagChip, loadPref, savePref } from "./util.js";
+import { buildThreads, fmtShort, fmtSize, plural, sender, subjectOf, tagChip, loadPref, savePref } from "./util.js";
 
 const PREFS = "md-list-prefs";
 const GROUPS_FOLDED = "md-folded-groups";
@@ -33,6 +33,7 @@ function loadPrefs() {
     show: SHOWS.some(([v]) => v === p.show) ? p.show : "",
     sort: SORTS.some(([v]) => v === p.sort) ? p.sort : "date-desc",
     grouped: p.grouped !== false,
+    threaded: p.threaded === true,
     from: "", since: "", until: "",
   };
 }
@@ -46,6 +47,7 @@ export function messageList(ctx) {
   const folded = new Set(loadPref(GROUPS_FOLDED, []));
   let groups = []; // { def, messages, next, total }
   let lastClicked = null;
+  const openThreads = new Set(); // conversations shown expanded, by their first message
   let seq = 0;
 
   const el = h("section", { class: "mail-list", "aria-label": "Messages" });
@@ -67,7 +69,7 @@ export function messageList(ctx) {
   const rows = h("div", { class: "rows", role: "list", "aria-label": "Messages" });
   const report = (e) => toast(e.message, "bad");
 
-  const savePrefs = () => savePref(PREFS, { show: st.filter.show, sort: st.filter.sort, grouped: st.filter.grouped });
+  const savePrefs = () => savePref(PREFS, { show: st.filter.show, sort: st.filter.sort, grouped: st.filter.grouped, threaded: st.filter.threaded });
 
   // baseQuery is the current view, search and filters as list parameters
   // (also how a bulk action selects every matching message).
@@ -164,6 +166,20 @@ export function messageList(ctx) {
     draw();
   }
 
+  // selectMany selects or unselects a whole conversation.
+  function selectMany(ids, on) {
+    st.selAll = false;
+    ids.forEach((id) => (on ? st.sel.add(id) : st.sel.delete(id)));
+    lastClicked = ids[0];
+    draw();
+  }
+
+  function setThreaded(on) {
+    st.filter.threaded = on;
+    savePrefs();
+    draw();
+  }
+
   const onKey = (e) => {
     if (!el.isConnected) { document.removeEventListener("keydown", onKey); return; }
     if (e.key === "Escape" && selectedCount() && !document.querySelector("dialog[open], .popover")) { clearSelection(); draw(); }
@@ -201,6 +217,7 @@ export function messageList(ctx) {
       ...SORTS.map(([v, l]) => ({ label: l, checked: st.filter.sort === v, action: () => setFilter({ sort: v }) })),
       "-",
       { label: "Group by starred and importance", checked: st.filter.grouped, action: () => setFilter({ grouped: !st.filter.grouped }) },
+      { label: "Group messages of the same conversation", checked: st.filter.threaded, action: () => setThreaded(!st.filter.threaded) },
     ]);
   }
 
@@ -238,6 +255,9 @@ export function messageList(ctx) {
         iconButton(st.filter.grouped ? "format-list-group" : "email-outline",
           st.filter.grouped ? "Grouped by starred and importance: click to show one list" : "One list: click to group by starred and importance",
           () => setFilter({ grouped: !st.filter.grouped }), { cls: "ghost" + (st.filter.grouped ? " on" : ""), pressed: st.filter.grouped }),
+        iconButton("forum-outline",
+          st.filter.threaded ? "Conversations: click to show every message separately" : "Click to group messages of the same conversation",
+          () => setThreaded(!st.filter.threaded), { cls: "ghost" + (st.filter.threaded ? " on" : ""), pressed: st.filter.threaded }),
         iconButton("sync", "Refresh", () => ctx.reload().catch(report), { cls: "ghost" }),
         h("span", { class: "list-count muted small" }, plural(st.total || 0, "message")));
       return;
@@ -266,25 +286,33 @@ export function messageList(ctx) {
 
   // ---- rows ----
 
-  function row(m) {
-    const checked = st.selAll || st.sel.has(m.id);
+  // row draws a message. For the first message of a conversation, thread is
+  // the conversation (it then stands for all its messages); child marks the
+  // other messages of an expanded conversation.
+  function row(m, thread, child) {
+    const ids = thread ? thread.messages.map((x) => x.id) : [m.id];
+    const n = ids.length;
+    const checked = st.selAll || ids.every((id) => st.sel.has(id));
     const selecting = selectedCount() > 0;
-    const box = h("input", { type: "checkbox", checked, "aria-label": `Select “${subjectOf(m)}”` });
-    box.addEventListener("click", (e) => select(m, e.target.checked, e.shiftKey));
+    const pick = (on, range) => (thread ? selectMany(ids, on) : select(m, on, range));
+    const box = h("input", { type: "checkbox", checked, "aria-label": thread ? `Select the conversation “${subjectOf(m)}”` : `Select “${subjectOf(m)}”` });
+    box.addEventListener("click", (e) => pick(e.target.checked, e.shiftKey));
     const star = h("button", { type: "button", class: "row-star" + (m.starred ? " on" : ""),
       title: m.starred ? "Remove the star" : "Star", "aria-label": m.starred ? "Remove the star" : "Star", "aria-pressed": String(m.starred),
       onclick: () => ctx.actions.toggleStar(m) }, icon(m.starred ? "star" : "star-outline", { size: 18 }));
     const tags = m.tags || [];
     const el = h("div", { role: "listitem", "data-id": m.id,
-      class: "row" + (m.seen ? "" : " unseen") + (st.open && st.open.id === m.id ? " active" : "") + (checked ? " checked" : "") },
+      class: "row" + ((thread ? thread.messages.some((x) => !x.seen) : !m.seen) ? " unseen" : "") + (child ? " child" : "")
+        + (st.open && ids.includes(st.open.id) ? " active" : "") + (checked ? " checked" : "") },
     h("div", { class: "row-side" }, h("label", { class: "row-check", title: "Select (Shift-click selects a range)" }, box), star),
     h("button", { type: "button", class: "row-open", onclick: (e) => {
-      if (selecting && !e.ctrlKey && !e.metaKey) { select(m, !checked, e.shiftKey); return; }
-      if (e.ctrlKey || e.metaKey) { select(m, !checked, false); return; }
+      if (selecting && !e.ctrlKey && !e.metaKey) { pick(!checked, e.shiftKey); return; }
+      if (e.ctrlKey || e.metaKey) { pick(!checked, false); return; }
       ctx.openMessage(m.id);
     } },
     h("div", { class: "row-top" },
       h("span", { class: "row-from" }, sender(m)),
+      thread ? threadCount(thread) : null,
       h("span", { class: "row-date" }, st.filter.sort.startsWith("size") ? fmtSize(m.size) : fmtShort(m.date))),
     h("div", { class: "row-subject" }, importanceIcon(m.importance), h("span", { class: "row-subject-text" }, subjectOf(m)),
       m.has_attachments ? icon("attachment", { size: 16, cls: "muted", label: "Has attachments" }) : null),
@@ -293,12 +321,39 @@ export function messageList(ctx) {
     el.addEventListener("contextmenu", (e) => {
       // A right-click on a selected message acts on the whole selection.
       if (checked && selectedCount() > 1) contextMenu(e, ctx.actions.targetItems(selection(), el));
+      else if (thread) contextMenu(e, ctx.actions.targetItems({ ids, count: n, msgs: thread.messages }, el));
       else contextMenu(e, ctx.actions.messageItems(m, el));
     });
     // On a touch screen a long press selects, as in phone mail apps; the
     // selection bar then has every action.
-    onLongPress(el, () => select(m, !checked, false));
+    onLongPress(el, () => pick(!checked, false));
     return el;
+  }
+
+  // threadCount is the badge of a conversation: how many messages it has,
+  // and a click shows or hides the others.
+  function threadCount(thread) {
+    const n = thread.messages.length;
+    const open = openThreads.has(thread.head.id);
+    const toggle = () => { if (open) openThreads.delete(thread.head.id); else openThreads.add(thread.head.id); draw(); };
+    const badge = h("span", { role: "button", tabindex: "0", class: "thread-count", "aria-expanded": String(open),
+      title: open ? "Hide the other messages of this conversation" : `Show the ${n} messages of this conversation`,
+      onclick: (e) => { e.stopPropagation(); toggle(); },
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); toggle(); } } },
+    String(n), icon("chevron-down", { size: 14 }));
+    return badge;
+  }
+
+  // threadRows draws a group as conversations: one row for each, and below it
+  // the other messages when it is expanded.
+  function threadRows(list) {
+    const out = [];
+    for (const t of buildThreads(list)) {
+      const many = t.messages.length > 1;
+      out.push(row(t.head, many ? t : null));
+      if (many && openThreads.has(t.head.id)) t.messages.slice(1).forEach((x) => out.push(row(x, null, true)));
+    }
+    return out;
   }
 
   function groupBlock(g, showHead) {
@@ -321,7 +376,7 @@ export function messageList(ctx) {
     const more = g.next && !isFolded ? h("div", { class: "more" }, h("button", { type: "button", class: "block small",
       onclick: (e) => loadMore(g, e.currentTarget) }, `Load more (${(g.total - g.messages.length).toLocaleString()} more)`)) : null;
     return h("div", { class: "group" + (isFolded ? " folded" : ""), role: "group", "aria-label": g.def.title },
-      head, isFolded ? null : g.messages.map(row), more);
+      head, isFolded ? null : (st.filter.threaded ? threadRows(g.messages) : g.messages.map((x) => row(x))), more);
   }
 
   function draw() {

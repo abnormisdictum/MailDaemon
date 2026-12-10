@@ -608,6 +608,17 @@ body.resizing iframe { pointer-events: none; }
 .row-tags { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.25rem; }
 .row.unseen .row-from, .row.unseen .row-subject-text { font-weight: 650; }
 .row.unseen { box-shadow: inset 3px 0 0 var(--accent); }
+.row.child { padding-left: 1.4rem; background: var(--surface-2); }
+.row.child.active, .row.child.checked { background: var(--accent-soft); }
+.thread-count {
+  display: inline-flex; align-items: center; gap: 0.1rem; flex: none; align-self: center;
+  font-size: 0.75rem; font-weight: 650; line-height: 1; color: var(--muted);
+  background: var(--border); border-radius: 999px; padding: 0.15rem 0.3rem 0.15rem 0.5rem; cursor: pointer;
+}
+.thread-count:hover { color: var(--text); }
+.thread-count:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.thread-count svg { transition: transform 0.15s; }
+.thread-count[aria-expanded="true"] svg { transform: rotate(180deg); }
 
 .tag-chip { display: inline-flex; align-items: center; font-size: 0.75rem; font-weight: 600; padding: 0.05rem 0.5rem; border-radius: 999px;
   background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); min-height: 0; white-space: nowrap; }

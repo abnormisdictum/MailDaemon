@@ -16,7 +16,7 @@ chevron-double-down chevron-double-up chevron-down chevron-left chevron-right cl
 delete-outline domain dots-vertical download email-edit-outline email-mark-as-unread email-multiple-outline
 email-open-outline email-outline email-plus-outline equal eye-outline file-document-edit-outline
 file-document-outline file-outline file-pdf-box filter-variant folder-edit-outline folder-move-outline
-folder-outline folder-plus-outline folder-remove-outline form-textbox format-list-group history image-outline
+folder-outline folder-plus-outline folder-remove-outline form-textbox format-list-group forum-outline history image-outline
 inbox information-outline lightning-bolt-outline logout magnify menu pencil-outline play plus reply reply-all
 send-outline server-outline share-outline shield-lock-outline sort-variant star star-off-outline star-outline
 sync tag-multiple-outline tag-outline tag-plus-outline tag-remove-outline text-box-outline theme-light-dark
