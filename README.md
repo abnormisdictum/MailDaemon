@@ -232,42 +232,16 @@ claiming a domain cannot capture the sign-in of an existing user.
 
 ## Android app
 
-`android/` holds a native companion app (Kotlin, Jetpack Compose, Android 8
-or newer) that uses the same REST API as the web interface. It covers daily
-mail work:
+The Android app, Maildroid, lives in its own repository,
+[MailDaemon-android](https://github.com/abnormisdictum/MailDaemon-android),
+with its build workflow, release APKs and documentation. It uses the same
+REST API as the web interface, connects only to the MailDaemon server chosen
+at setup, and needs no Google services. The server's part is described
+below: single sign-on from the app, app sessions and phone notifications.
 
-- Sign-in with a password, an authenticator or recovery code, or single
-  sign-on. Accounts that must first change their password or set up
-  two-factor sign-in are sent to the web app. Passkeys work in the web app
-  only.
-- The folder drawer with every account, its folders (create, rename and
-  delete by long press, check for new mail) and tags.
-- The message list, grouped into starred, important, other and low
-  importance, with search, filters, sorting, pull to refresh, and long press
-  for multi-select with bulk actions (read, star, importance, tags, move,
-  delete here or also on the server), as in the web app.
-- Reading: the server's sanitized HTML in a WebView with scripts off that
-  can only reach the MailDaemon server (remote images only on request,
-  through the server's proxy); links open in the browser. Attachments open
-  in other apps or are saved.
-- Writing, replying and forwarding with attachments, and an AI draft.
-- Ask AI, with proposals to apply or cancel; AI summaries; rules, with
-  preview and run; notification and automatic-tagging settings.
-
-Swipe actions: swiping a message in the list does what you choose in
-Settings → Swipe actions, separately for right and left: mark as read or
-unread, star, archive, move to junk, delete (which asks whether to delete in
-MailDaemon only or on the mail server too), or nothing. Right marks as read
-and left archives until you change it.
-
-Mail accounts, security and administration stay in the web app.
-
-The app keeps its session cookie encrypted with a key in the Android
-Keystore and excludes its data from backups. It requires `https://` unless
-the user explicitly allows unencrypted connections for a server on their own
-network. App sessions (the app sends `X-MailDaemon-App`) last *System
-settings → Security → App session lifetime* (30 days by default); users end
-them under *Account → Signed-in devices*.
+App sessions (the app sends `X-MailDaemon-App`) last *System settings →
+Security → App session lifetime* (30 days by default); users end them under
+*Account → Signed-in devices*.
 
 Single sign-on from the app uses the browser: the app sends a hash of a
 one-time secret with `POST /auth/oidc/start`, the identity provider sends the
@@ -275,62 +249,6 @@ browser back to MailDaemon, which redirects to `maildaemon://sso` with a
 single-use code valid for 2 minutes. The app exchanges the code and the
 secret for a session with `POST /auth/oidc/app`; another app that catches
 the redirect has the code but not the secret.
-
-### Network access and dependencies
-
-The app connects to one server only: the MailDaemon server chosen at setup.
-- **Every request is checked:** each request the app sends is compared with
-  that server's address (scheme, host and port) and refused otherwise,
-  redirects included.
-- **Email view:** loads only from the server (remote images through the
-  server's proxy). The system WebView's Safe Browsing lookups and usage
-  metrics are turned off.
-- **Everything is in the APK:** every library, icon and font is packaged,
-  and the app has no update checker, analytics or crash reporting.
-- **No Google services:** the app does not use Google Play services or
-  Firebase. The build fails if a dependency brings in Google Play services,
-  Firebase, Google's HTTP client or a crash reporter. CI also checks the
-  built APK's classes and manifest and lists its permissions.
-- **Notifications** come through the UnifiedPush distributor app you choose
-  (such as ntfy), which connects to your organization's push server; the
-  MailDaemon app itself opens no connection for them.
-
-Other apps do their own networking when you use them from MailDaemon: the
-browser for single sign-on and for links you open, an app store when you
-tap *Get ntfy*, and the distributor app. Android itself resolves the
-server's name (DNS) and updates the system WebView.
-
-It runs on Android 8.0 (API 26) and newer, on AOSP builds such as LineageOS
-or GrapheneOS, without Google Play services, rooted or not. Where the phone
-lacks a part it uses:
-- no WebView: messages are shown as text;
-- no browser: single sign-on says it needs one;
-- a keystore that does not work: the session is kept in memory only, and
-  you sign in again after a restart.
-
-### Building the APK
-
-The `android` workflow lints, runs the unit tests and builds a debug and a
-release APK on every change under `android/`. The APKs and their SHA-256
-sums are kept as the run's artifact for 30 days, and attached to the GitHub
-release for `v*` tags. To sign release builds, add these repository secrets
-(without them the release APK is unsigned and the debug APK is the one to
-install):
-
-| Secret | Value |
-|---|---|
-| `MD_KEYSTORE_BASE64` | The keystore, as `base64 -w0 release.jks` |
-| `MD_KEYSTORE_PASSWORD` | Its password |
-| `MD_KEY_ALIAS` | The key's alias |
-| `MD_KEY_PASSWORD` | The key's password |
-
-```sh
-keytool -genkeypair -v -keystore release.jks -keyalg RSA -keysize 4096 -validity 10000 -alias maildaemon
-```
-
-Locally, with the Android SDK: `cd android && ./gradlew assembleDebug`, or
-put `storeFile`, `storePassword`, `keyAlias` and `keyPassword` in
-`android/keystore.properties` (ignored by git) for signed release builds.
 
 ## Phone notifications (UnifiedPush)
 
@@ -420,17 +338,9 @@ How it is protected:
 Each user's phones are listed under *Account → Phone notifications* in the
 web app, where they can be tested or removed.
 
-### Notification buttons
-
-Each mail notification on the Android app has **Reply**, **Mark as read** and
-**Delete**. Reply opens the app on a reply with the keyboard ready; Mark as
-read and Delete work without opening it, through the app's own session and
-only against your MailDaemon server. Android shows at most three buttons, so
-Delete first changes the notification into the question *Only in MailDaemon*
-(as the web app's Delete) or *Everywhere* (also on the mail server), with
-*Keep* to cancel. Deleting asks for the phone to be unlocked. Since Android 7
-the buttons are shown as text, not icons, and since Android 12 they appear
-when the notification is expanded.
+Each mail notification in the Android app has Reply, Mark as read and
+Delete buttons that use the ordinary mail API; they are described in the
+app's repository.
 
 ## Platform administrators in organizations
 
@@ -952,10 +862,8 @@ change to a message, used alike by the API, rules and the AI), `rules`,
 `compose`, `accounts`, `ai`, `rules`, `actions`). `push` sends phone
 notifications (Web Push encryption and VAPID, standard library only).
 
-The Android app (`android/`) is a single module: `data` (API client and
-models), `push` (UnifiedPush receiver and notifications), `ui` (Compose
-screens) and `util`. `./gradlew lintDebug testDebugUnitTest assembleDebug`
-builds and checks it.
+The Android app is developed in
+[MailDaemon-android](https://github.com/abnormisdictum/MailDaemon-android).
 
 Icons are [Material Design Icons](https://pictogrammers.com/library/mdi/)
 by Pictogrammers, under the Apache License 2.0. Only the icons in use are

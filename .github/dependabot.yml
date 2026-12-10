@@ -12,12 +12,3 @@ updates:
     directory: /
     schedule:
       interval: weekly
-  - package-ecosystem: gradle
-    directory: /android
-    schedule:
-      interval: weekly
-    # Gradle, the Android Gradle plugin, Kotlin and the Compose BOM depend on
-    # each other: one at a time they fail to build, so they come together.
-    groups:
-      android:
-        patterns: ["*"]
