@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"github.com/abnormisdictum/maildaemon/internal/events"
 	"net"
 	"net/http"
 	"net/url"
@@ -375,8 +376,33 @@ func (s *Server) authed(level int, h func(http.ResponseWriter, *http.Request) er
 		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, p))
 		if err := h(w, r); err != nil {
 			s.fail(w, r, err)
+			return
+		}
+		if changesMail(r) {
+			// Other devices of the user hear that something changed.
+			s.hub.Publish(p.User.ID, events.Event{Type: "changed", Origin: p.Session.ID})
 		}
 	}
+}
+
+// changesMail reports whether a successful request changed the user's mail,
+// folders, rules or accounts, which clients showing them should reload.
+func changesMail(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return false
+	}
+	path := r.URL.Path
+	if !strings.HasPrefix(path, "/api/v1/mail/") && !strings.HasPrefix(path, "/api/v1/ai/proposals/") {
+		return false
+	}
+	for _, quiet := range []string{"/test", "/preview", "/oauth/", "/sync"} { // these change nothing, or publish when the sync ends
+		if strings.Contains(path, quiet) {
+			return false
+		}
+	}
+	return true
 }
 
 // slow gives a handler that waits on another server (the AI server, a mail

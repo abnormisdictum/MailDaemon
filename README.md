@@ -250,6 +250,10 @@ single-use code valid for 2 minutes. The app exchanges the code and the
 secret for a session with `POST /auth/oidc/app`; another app that catches
 the redirect has the code but not the secret.
 
+## Live updates (event stream)
+
+`GET /api/v1/events` is a Server-Sent Events stream for signed-in clients (the desktop app uses it). Events: `hello` (connected), `mail` (new inbox mail, with up to 5 messages for a notification), `changed` (something in the mailbox changed; carries the `origin` session id so a client can ignore its own changes), and `signedout` (the session ended). Clients should reload everything whenever the stream (re)connects. The hub is in-process, so it assumes a single server instance.
+
 ## Phone notifications (UnifiedPush)
 
 The server notifies the Android app of new mail through

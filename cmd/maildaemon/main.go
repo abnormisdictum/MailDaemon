@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/abnormisdictum/maildaemon/internal/events"
 	"log/slog"
 	"net"
 	"net/http"
@@ -109,6 +110,10 @@ func serve() int {
 		// Rules first, so phones hear only about mail still in the inbox.
 		engine.Process(ctx, actions.Actor{TenantID: a.TenantID, UserID: a.UserID}, ids)
 		notifier.NewMail(a.TenantID, a.UserID, ids)
+		apiServer.AnnounceNewMail(ctx, a.UserID, ids)
+	}
+	worker.OnChanged = func(a store.MailAccount) {
+		apiServer.Events().Publish(a.UserID, events.Event{Type: "changed"})
 	}
 	worker.OnNewMail = func() { emb.Kick(); tag.Kick() }
 	go worker.Run(ctx)

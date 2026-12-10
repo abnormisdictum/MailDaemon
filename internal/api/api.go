@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"github.com/abnormisdictum/maildaemon/internal/events"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,6 +59,7 @@ type Server struct {
 	proxyLoaded time.Time
 
 	push              *push.Notifier
+	hub               *events.Hub          // changes announced to open event streams
 	oidcHandoffs      ttlStore[ssoHandoff] // single sign-ins finished for the phone app
 	oauthCodes        ttlStore[oauthCode]  // OAuth authorization codes for AI clients (MCP)
 	mcpLimiter        *auth.Limiter        // MCP requests per grant
@@ -81,6 +83,7 @@ func New(log *slog.Logger, st *store.Store, set *settings.Service, worker *mails
 		openLimiter: auth.NewLimiter(60, 15*time.Minute), proxyKey: key, tagger: tag,
 		mcpLimiter: auth.NewLimiter(300, 5*time.Minute),
 		push:       push.New(log, st, set, set.Sealer),
+		hub:        &events.Hub{},
 	}
 }
 
@@ -208,6 +211,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/mail/rules/{id}", s.authed(anyUser, s.updateRule))
 	mux.HandleFunc("DELETE /api/v1/mail/rules/{id}", s.authed(anyUser, s.deleteRule))
 	mux.HandleFunc("POST /api/v1/mail/rules/{id}/run", s.authed(anyUser, s.slow(5*time.Minute, s.runRule)))
+	mux.HandleFunc("GET /api/v1/events", s.authed(anyUser, s.eventStream))
 	mux.HandleFunc("GET /api/v1/me/prefs", s.authed(anyUser, s.getPrefs))
 	mux.HandleFunc("GET /api/v1/me/push", s.authed(anyUser, s.pushStatus))
 	mux.HandleFunc("POST /api/v1/me/push/devices", s.authed(anyUser, s.savePushDevice))
@@ -283,3 +287,6 @@ func (s *Server) audit(tx *store.Tx, r *http.Request, actor *store.User, tenantI
 
 // Notifier sends phone notifications; the sync worker calls it for new mail.
 func (s *Server) Notifier() *push.Notifier { return s.push }
+
+// Events is where changes are announced to clients with an open event stream.
+func (s *Server) Events() *events.Hub { return s.hub }

@@ -177,7 +177,7 @@ func (w *Worker) applyPOP3Ops(ctx context.Context, a store.MailAccount, c *mailc
 // refreshFlags copies read state and stars (\Flagged) from the server for
 // messages already downloaded. With CONDSTORE it runs only when something
 // changed.
-func (w *Worker) refreshFlags(ctx context.Context, c *mailclient.IMAP, mb *store.Mailbox, status *mailclient.MailboxStatus) error {
+func (w *Worker) refreshFlags(ctx context.Context, c *mailclient.IMAP, mb *store.Mailbox, status *mailclient.MailboxStatus, st *stats) error {
 	if status.HighestModSeq != 0 && status.HighestModSeq == mb.ModSeq {
 		return nil
 	}
@@ -193,6 +193,7 @@ func (w *Worker) refreshFlags(ctx context.Context, c *mailclient.IMAP, mb *store
 		seen = append(seen, hasFlag(f, `\Seen`))
 		flagged = append(flagged, hasFlag(f, `\Flagged`))
 	}
+	st.flags = true
 	return w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error {
 		if err := tx.ApplyServerFlags(mb.ID, uids, seen, flagged); err != nil {
 			return err

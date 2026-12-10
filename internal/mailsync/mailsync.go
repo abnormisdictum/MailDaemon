@@ -52,6 +52,9 @@ type Worker struct {
 	OnStored func(ctx context.Context, a store.MailAccount, ids []string)
 	// OnNewMail, if set, is called after a sync stored new messages.
 	OnNewMail func()
+	// OnChanged, if set, is called after a sync that stored messages or
+	// copied changes (read state, stars) from the server.
+	OnChanged func(a store.MailAccount)
 
 	allowLoopback bool // tests only
 }
@@ -164,6 +167,9 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 	if stats.stored > 0 && w.OnNewMail != nil {
 		w.OnNewMail()
 	}
+	if (stats.stored > 0 || stats.flags) && w.OnChanged != nil {
+		w.OnChanged(a)
+	}
 	w.followUp(a.ID)
 	if _, changed := w.again.LoadAndDelete(a.ID); changed {
 		// The server reported more while this sync ran.
@@ -192,6 +198,7 @@ func (w *Worker) followUp(accountID string) {
 type stats struct {
 	opsTried        bool // the queued changes were tried (the connection worked)
 	stored, skipped int
+	flags           bool     // read state and stars were copied from the server
 	ids             []string // stored messages
 }
 
@@ -521,7 +528,7 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 	if status.Exists == 0 {
 		return save(lastUID)
 	}
-	if err := w.refreshFlags(ctx, c, mb, status); err != nil {
+	if err := w.refreshFlags(ctx, c, mb, status, st); err != nil {
 		return err
 	}
 	if status.UIDNext > 0 && status.UIDNext <= lastUID+1 {
