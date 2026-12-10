@@ -117,3 +117,21 @@ func TestEventHubDropsForSlowClients(t *testing.T) {
 		t.Fatal("stream still registered")
 	}
 }
+
+func TestLoopbackRedirect(t *testing.T) {
+	for u, want := range map[string]bool{
+		"http://127.0.0.1:41234/sso":         true,
+		"http://[::1]:41234/sso":             true,
+		"http://localhost:41234/sso":         false,
+		"https://127.0.0.1:41234/sso":        false,
+		"http://127.0.0.1:41234/other":       false,
+		"http://127.0.0.1:80/sso":            false,
+		"http://127.0.0.1:41234/sso?x=1":     false,
+		"http://evil.com@127.0.0.1:4444/sso": false,
+		"http://127.0.0.1/sso":               false,
+	} {
+		if got := loopbackRedirect(u); got != want {
+			t.Errorf("%s: got %v", u, got)
+		}
+	}
+}

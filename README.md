@@ -254,6 +254,8 @@ the redirect has the code but not the secret.
 
 `GET /api/v1/events` is a Server-Sent Events stream for signed-in clients (the desktop app uses it). Events: `hello` (connected), `mail` (new inbox mail, with up to 5 messages for a notification), `changed` (something in the mailbox changed; carries the `origin` session id so a client can ignore its own changes), and `signedout` (the session ended). Clients should reload everything whenever the stream (re)connects. The hub is in-process, so it assumes a single server instance.
 
+The desktop app signs in with single sign-on like the phone app, but returns through a loopback address: `POST /api/v1/auth/oidc/start` also takes `app_redirect` (only `http://127.0.0.1:<port>/sso` or `http://[::1]:<port>/sso`, with `app_challenge`), and the browser is sent back there with `?code=` for `POST /api/v1/auth/oidc/app`.
+
 ## Phone notifications (UnifiedPush)
 
 The server notifies the Android app of new mail through

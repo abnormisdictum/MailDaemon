@@ -24,6 +24,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +48,9 @@ type oidcFlow struct {
 	// appChallenge, for a sign-in from the phone app: the S256 hash of a
 	// secret only the app knows, which it must show to collect the session.
 	appChallenge string
+	// appRedirect, for the desktop app, is its loopback address
+	// (http://127.0.0.1:port/sso) in place of the phone app's maildaemon://sso.
+	appRedirect string
 }
 
 // ssoHandoff is a finished single sign-on waiting for the phone app.
@@ -204,6 +208,23 @@ func (s *Server) checkDomainsFree(r *http.Request, tenantID string, raw json.Raw
 type oidcStartRequest struct {
 	Email        string `json:"email"`
 	AppChallenge string `json:"app_challenge"` // from the phone app: base64url SHA-256 of its secret
+	// AppRedirect, from the desktop app, is where the browser returns:
+	// http://127.0.0.1:<port>/sso on this computer. Only loopback is accepted.
+	AppRedirect string `json:"app_redirect"`
+}
+
+// loopbackRedirect reports whether u is http://127.0.0.1:<port>/sso (or
+// [::1]), the only address the desktop app may ask the browser to return to.
+func loopbackRedirect(u string) bool {
+	p, err := url.Parse(u)
+	if err != nil || p.Scheme != "http" || p.Path != "/sso" || p.RawQuery != "" || p.Fragment != "" || p.User != nil {
+		return false
+	}
+	if h := p.Hostname(); h != "127.0.0.1" && h != "::1" {
+		return false
+	}
+	port, err := strconv.Atoi(p.Port())
+	return err == nil && port >= 1024 && port <= 65535
 }
 
 var errSSOUnavailable = badRequest("email", "Single sign-on is not available for this address. Sign in with your password, or ask your administrator.")
@@ -229,6 +250,9 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	if req.AppRedirect != "" && (req.AppChallenge == "" || !loopbackRedirect(req.AppRedirect)) {
+		return badRequest("app_redirect", "Invalid app redirect.")
+	}
 	var cfg oidcSettings
 	var pol oidc.Policy
 	var tenantID string
@@ -290,7 +314,7 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) error {
 	}
 	browser := oidc.Random(32)
 	flow := oidcFlow{tenantID: tenantID, issuer: cfg.issuer, clientID: cfg.clientID, redirect: base + callbackPath,
-		nonce: oidc.Random(24), verifier: oidc.Random(48), binding: sha256.Sum256([]byte(browser)), appChallenge: req.AppChallenge}
+		nonce: oidc.Random(24), verifier: oidc.Random(48), binding: sha256.Sum256([]byte(browser)), appChallenge: req.AppChallenge, appRedirect: req.AppRedirect}
 	state, err := s.oidcFlows.put(flow, oidcFlowTTL)
 	if err != nil {
 		return err
@@ -355,10 +379,14 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) error {
 	if flow != nil && flow.appChallenge != "" {
 		// Back to the phone app by a redirect: browsers open app links from
 		// redirects, not from pages that move on by themselves.
+		back := appRedirect
+		if flow.appRedirect != "" {
+			back = flow.appRedirect
+		}
 		if handoff != "" {
-			target = appRedirect + "?code=" + url.QueryEscape(handoff)
+			target = back + "?code=" + url.QueryEscape(handoff)
 		} else {
-			target = appRedirect + "?error=" + url.QueryEscape(strings.TrimPrefix(target, "/login?sso_error="))
+			target = back + "?error=" + url.QueryEscape(strings.TrimPrefix(target, "/login?sso_error="))
 		}
 		http.Redirect(w, r, target, http.StatusFound)
 		return nil
