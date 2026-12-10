@@ -490,6 +490,11 @@ type MessageSummary struct {
 	Starred        bool      `json:"starred"`
 	Importance     int       `json:"importance"` // 1 high, 0 normal, -1 low
 	Tags           []string  `json:"tags"`
+	// The threading headers, filled in by ListMessages so clients can group a
+	// conversation (a message detail carries its own copies).
+	MessageID  string `json:"message_id,omitempty"`
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	References string `json:"references,omitempty"`
 }
 
 const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_address, sort_date, snippet, has_attachments, seen, size,
@@ -680,7 +685,7 @@ func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, strin
 		args = append(args, o.Offset)
 		tail += ` OFFSET $` + strconv.Itoa(len(args))
 	}
-	rows, err := t.query(`SELECT `+summaryCols+`, (`+key.expr+`)::text AS sort_key FROM messages WHERE `+where+
+	rows, err := t.query(`SELECT `+summaryCols+`, coalesce(message_id, ''), coalesce(in_reply_to, ''), coalesce(refs, ''), (`+key.expr+`)::text AS sort_key FROM messages WHERE `+where+
 		` ORDER BY `+key.expr+` `+dir+`, id `+dir+tail, args...)
 	if err != nil {
 		return nil, "", err
@@ -691,7 +696,7 @@ func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, strin
 	for rows.Next() {
 		var m MessageSummary
 		if err := rows.Scan(&m.ID, &m.AccountID, &m.MailboxID, &m.Subject, &m.FromName, &m.FromAddress,
-			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &m.Starred, &m.Importance, pq.Array(&m.Tags), &last); err != nil {
+			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &m.Starred, &m.Importance, pq.Array(&m.Tags), &m.MessageID, &m.InReplyTo, &m.References, &last); err != nil {
 			return nil, "", err
 		}
 		list = append(list, m)
