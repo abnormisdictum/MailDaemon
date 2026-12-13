@@ -190,10 +190,13 @@ func Build(d Draft, now time.Time) ([]byte, []string, error) {
 	if d.From.Address == "" {
 		return nil, nil, errors.New("the sender address is missing")
 	}
+	if err := checkAddress("sender", d.From); err != nil {
+		return nil, nil, err
+	}
 	var rcpts []string
 	for _, list := range [][]mail.Address{d.To, d.Cc, d.Bcc} {
 		for _, a := range list {
-			if err := noCRLF("recipient", a.Address); err != nil {
+			if err := checkAddress("recipient", a); err != nil {
 				return nil, nil, err
 			}
 			rcpts = append(rcpts, a.Address)
@@ -269,6 +272,15 @@ func Build(d Draft, now time.Time) ([]byte, []string, error) {
 	}
 	fmt.Fprintf(&b, "--%s--\r\n", boundary)
 	return b.Bytes(), rcpts, nil
+}
+
+// checkAddress refuses an address or display name that holds a line break or
+// NUL, which could start a new header or command.
+func checkAddress(label string, a mail.Address) error {
+	if err := noCRLF(label, a.Address); err != nil {
+		return err
+	}
+	return noCRLF(label+" name", a.Name)
 }
 
 func joinAddrs(list []mail.Address) string {

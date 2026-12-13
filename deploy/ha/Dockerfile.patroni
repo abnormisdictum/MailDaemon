@@ -9,8 +9,10 @@ RUN apt-get update \
  && /opt/patroni/bin/pip install --no-cache-dir 'patroni[etcd3]>=4,<5' 'psycopg[binary]>=3,<4' \
  && rm -rf /var/lib/apt/lists/*
 
-COPY entrypoint.sh post_bootstrap.sh /
-RUN chmod 0755 /entrypoint.sh /post_bootstrap.sh
+COPY entrypoint.sh post_bootstrap.sh backup.sh /
+# /backups is owned by postgres so the named volume mounted there is writable.
+RUN chmod 0755 /entrypoint.sh /post_bootstrap.sh /backup.sh \
+ && mkdir /backups && chown postgres:postgres /backups
 
 USER postgres
 ENTRYPOINT ["/entrypoint.sh"]

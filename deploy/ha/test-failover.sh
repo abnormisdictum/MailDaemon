@@ -97,4 +97,8 @@ wait_until 120 "$OLD to be primary" bash -c "[ \"\$(docker compose exec -T $NEW 
 wait_until 120 "the app after the switchover" signed_in_as_admin
 api GET /api/v1/me | head -n1 | jq -e '.user.name == "Renamed after failover"' >/dev/null || die "data lost in the switchover"
 
+log "a backup can be taken and read back"
+docker compose run --rm --no-deps -e BACKUP_ONCE=1 backup
+docker compose run --rm --no-deps --entrypoint sh backup -c 'pg_restore --list "$(ls -1t /backups/maildaemon-*.dump | head -n1)" | grep -q "TABLE DATA"' || die "the backup cannot be read back"
+
 log "PASS"

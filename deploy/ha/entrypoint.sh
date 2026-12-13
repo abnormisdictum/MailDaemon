@@ -18,6 +18,11 @@ name: ${NODE_NAME}
 restapi:
   listen: 0.0.0.0:8008
   connect_address: ${NODE_NAME}:8008
+  # Reading is open (health checks); anything that changes the cluster (a
+  # switchover, a restart, a reload) needs this login.
+  authentication:
+    username: patroni
+    password: '${POSTGRES_PASSWORD}'
 
 etcd3:
   hosts: ${ETCD_HOSTS}

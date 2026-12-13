@@ -402,3 +402,20 @@ func TestCapabilitiesAfterSignIn(t *testing.T) {
 		c.Close()
 	}
 }
+
+func TestBuildRefusesLineBreaksInAddresses(t *testing.T) {
+	ok := mail.Address{Name: "Ann", Address: "ann@example.org"}
+	for name, d := range map[string]Draft{
+		"sender address": {From: mail.Address{Address: "a@example.org\r\nBcc: x@evil.test"}, To: []mail.Address{ok}},
+		"sender name":    {From: mail.Address{Name: "A\r\nBcc: x@evil.test", Address: "a@example.org"}, To: []mail.Address{ok}},
+		"recipient name": {From: ok, To: []mail.Address{{Name: "B\nBcc: x@evil.test", Address: "b@example.org"}}},
+		"recipient NUL":  {From: ok, To: []mail.Address{{Address: "b@example.org\x00"}}},
+	} {
+		if _, _, err := Build(d, time.Now()); err == nil {
+			t.Errorf("%s: Build accepted a line break", name)
+		}
+	}
+	if _, _, err := Build(Draft{From: ok, To: []mail.Address{ok}, Subject: "Hi", Body: "x"}, time.Now()); err != nil {
+		t.Errorf("a normal message was refused: %v", err)
+	}
+}

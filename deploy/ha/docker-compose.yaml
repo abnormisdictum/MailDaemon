@@ -112,7 +112,22 @@ services:
     security_opt: ["no-new-privileges:true"]
     logging: *logging
 
+  # A dump of the database every day, kept for two weeks (see README: back up
+  # the app-data volume too, it holds the key that unseals stored passwords).
+  backup:
+    image: maildaemon-patroni:local
+    entrypoint: ["/backup.sh"]
+    restart: unless-stopped
+    depends_on: [pg1, pg2]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes: [backups:/backups]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
 volumes:
+  backups:
   etcd1-data:
   etcd2-data:
   etcd3-data:

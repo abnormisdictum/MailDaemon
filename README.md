@@ -66,6 +66,21 @@ it failed, for example because a password was missing, fix `.env` and recreate
 the volume: `docker compose down -v && docker compose up -d`. This deletes all
 data.
 
+## Replicated database, failover and backups
+
+`deploy/ha/` runs two PostgreSQL nodes under Patroni with three etcd members. One node is the primary; commits are acknowledged only after the standby has them, so a failover loses nothing. If the primary fails the standby takes over within about 30 seconds and the app, which lists both nodes, reconnects by itself. `deploy/ha/test-failover.sh` (run by CI) kills the primary and checks this.
+
+```
+cd deploy/ha && cp .env.example .env   # set the three passwords
+docker compose up -d --build
+```
+
+Replication is not a backup: a mistaken delete is replicated too. The `backup` service writes a dump every 24 hours (`BACKUP_EVERY_HOURS`) and keeps the newest 14 (`BACKUP_KEEP`) in the `backups` volume. Stored mail-account passwords and API keys are encrypted with `master.key` in the `app-data` volume, so back up both volumes, and keep them apart from each other if you can.
+
+To restore, start an empty cluster, stop the app, and run `pg_restore --clean --if-exists --no-owner -d maildaemon <dump>` against the primary as the `postgres` user.
+
+The database and etcd ports are not published. etcd and Patroni's read-only API have no authentication, so keep that Compose network private; Patroni's cluster-changing calls need the `patroni` login (the `POSTGRES_PASSWORD`).
+
 ## Security model of the deployment
 
 | | app | db |
