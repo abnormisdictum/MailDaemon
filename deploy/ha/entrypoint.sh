@@ -27,6 +27,12 @@ restapi:
 etcd3:
   hosts: ${ETCD_HOSTS}
 
+# patronictl (used for planned switchovers) logs in with the same account.
+ctl:
+  authentication:
+    username: patroni
+    password: '${POSTGRES_PASSWORD}'
+
 bootstrap:
   dcs:
     # A failed primary is replaced after at most ttl seconds.

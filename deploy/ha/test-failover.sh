@@ -101,7 +101,7 @@ docker compose start "$OLD"
 wait_until 240 "$OLD to follow $NEW" bash -c "docker compose exec -T $NEW /opt/patroni/bin/patronictl -c /tmp/patroni.yml list --format json | jq -e --arg m $OLD 'map(select(.Member==\$m and (.State==\"streaming\" or .State==\"running\") and .Role!=\"Leader\")) | length == 1'"
 
 log "planned switchover back to $OLD, with no data loss"
-docker compose exec -T "$NEW" /opt/patroni/bin/patronictl -c /tmp/patroni.yml switchover --leader "$NEW" --candidate "$OLD" --force >/dev/null
+docker compose exec -T "$NEW" /opt/patroni/bin/patronictl -c /tmp/patroni.yml switchover --leader "$NEW" --candidate "$OLD" --force || die "the switchover was refused"
 wait_until 120 "$OLD to be primary" bash -c "[ \"\$(docker compose exec -T $NEW /opt/patroni/bin/patronictl -c /tmp/patroni.yml list --format json | jq -r '.[] | select(.Role==\"Leader\" and .State==\"running\") | .Member')\" = $OLD ]"
 wait_until 120 "the app after the switchover" signed_in_as_admin
 api GET /api/v1/me | head -n1 | jq -e '.user.name == "Renamed after failover"' >/dev/null || die "data lost in the switchover"
