@@ -18,6 +18,9 @@ import (
 
 const sessionCookie = "md_session"
 
+// hsts is one year; subdomains are not included, as they may belong to others.
+const hsts = "max-age=31536000"
+
 // securityHeaders sets strict defaults on every response.
 func securityHeaders(next http.Handler) http.Handler {
 	const csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
@@ -32,6 +35,10 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		h.Set("Cache-Control", "no-store")
+		if isHTTPS(r) {
+			// Browsers that have seen the site over HTTPS refuse plain HTTP to it.
+			h.Set("Strict-Transport-Security", hsts)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -7,15 +7,18 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"sort"
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq" // registers the "postgres" driver
+	"github.com/lib/pq"
 )
 
 //go:embed migrations/*.sql
@@ -26,6 +29,10 @@ var ErrNotFound = errors.New("not found")
 
 // ErrConflict is returned when a unique constraint is violated.
 var ErrConflict = errors.New("already exists")
+
+// ErrUnavailable is returned when no database server accepts writes, for
+// example for the few seconds while a standby takes over from a failed primary.
+var ErrUnavailable = errors.New("database unavailable")
 
 // Scope decides which rows a transaction may see.
 type Scope struct {
@@ -50,17 +57,27 @@ type Store struct{ db *sql.DB }
 
 // Open connects and verifies the connection.
 func Open(ctx context.Context, dsn string) (*Store, error) {
+	st, err := newStore(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := st.db.PingContext(ctx); err != nil {
+		st.db.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+// newStore prepares the pool without connecting.
+func newStore(dsn string) (*Store, error) {
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(5)
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxIdleConns)
 	db.SetConnMaxIdleTime(5 * time.Minute)
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, err
-	}
+	db.SetConnMaxLifetime(30 * time.Minute) // so a connection never outlives a change of primary for long
 	return &Store{db: db}, nil
 }
 
@@ -70,33 +87,131 @@ func (s *Store) Close() error { return s.db.Close() }
 // Ping checks the connection.
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
+const (
+	maxOpenConns = 20
+	maxIdleConns = 5
+	// beginAttempts is how often a transaction is started before giving up;
+	// the pauses between attempts grow by beginPause each time.
+	beginAttempts = 4
+	beginPause    = 400 * time.Millisecond
+)
+
 // Tx runs fn in a transaction with the given scope. The transaction commits if
 // fn returns nil and rolls back otherwise.
 func (s *Store) Tx(ctx context.Context, scope Scope, fn func(*Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	settings, err := scope.settings()
+	if err != nil {
+		return err
+	}
+	tx, err := s.begin(ctx, settings)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after commit
 
-	mode := "tenant"
-	switch {
-	case scope.system:
-		mode = "system"
-	case scope.tenantID == "":
-		return errors.New("store: scope without tenant id")
-	case scope.userID != "":
-		mode = "user"
-	}
-	if _, err := tx.ExecContext(ctx,
-		`SELECT set_config('app.scope', $1, true), set_config('app.tenant_id', $2, true), set_config('app.user_id', $3, true)`,
-		mode, scope.tenantID, scope.userID); err != nil {
-		return err
-	}
 	if err := fn(&Tx{tx: tx, ctx: ctx}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// settings is what the transaction tells the database about its scope.
+func (sc Scope) settings() ([3]string, error) {
+	switch {
+	case sc.system:
+		return [3]string{"system", sc.tenantID, sc.userID}, nil
+	case sc.tenantID == "":
+		return [3]string{}, errors.New("store: scope without tenant id")
+	case sc.userID != "":
+		return [3]string{"user", sc.tenantID, sc.userID}, nil
+	}
+	return [3]string{"tenant", sc.tenantID, sc.userID}, nil
+}
+
+// begin starts a transaction with the scope set. Nothing has run yet when
+// that fails, so it is safe to try again, which lets a request ride out the
+// moment a standby takes over.
+func (s *Store) begin(ctx context.Context, scope [3]string) (*sql.Tx, error) {
+	var err error
+	for attempt := 0; attempt < beginAttempts; attempt++ {
+		if attempt > 0 {
+			s.dropIdle()
+			if err := pause(ctx, time.Duration(attempt)*beginPause); err != nil {
+				return nil, err
+			}
+		}
+		var tx *sql.Tx
+		if tx, err = s.beginOnce(ctx, scope); err == nil {
+			return tx, nil
+		}
+		if !retryable(err) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+func (s *Store) beginOnce(ctx context.Context, scope [3]string) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, connectError{err}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`SELECT set_config('app.scope', $1, true), set_config('app.tenant_id', $2, true), set_config('app.user_id', $3, true)`,
+		scope[0], scope[1], scope[2]); err != nil {
+		tx.Rollback() //nolint:errcheck
+		return nil, err
+	}
+	return tx, nil
+}
+
+// dropIdle closes the pooled connections that are not in use, which may be
+// connected to a server that is no longer the primary.
+func (s *Store) dropIdle() {
+	s.db.SetMaxIdleConns(0)
+	s.db.SetMaxIdleConns(maxIdleConns)
+}
+
+// pause waits for d, or returns the context's error.
+func pause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// connectError marks a failure to get a connection at all.
+type connectError struct{ err error }
+
+func (e connectError) Error() string { return e.err.Error() }
+func (e connectError) Unwrap() error { return e.err }
+
+// retryable reports whether err, from starting a transaction, is the kind
+// that goes away by itself: a server that is down or restarting, or one that
+// is no longer the primary. A wrong password, a missing database or a
+// cancelled request are not.
+func retryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var pe *pq.Error
+	if errors.As(err, &pe) {
+		switch pe.Code.Class() {
+		case "08", "57": // connection exceptions; shutting down, cannot connect now
+			return true
+		}
+		return pe.Code == "25006" // read-only transaction: a server that was demoted
+	}
+	var ce connectError
+	if errors.As(err, &ce) {
+		return true // not a refusal by the server above: no host was reachable or writable
+	}
+	var ne net.Error
+	return errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ne)
 }
 
 // Tx is a scoped transaction. Domain queries are methods on it.

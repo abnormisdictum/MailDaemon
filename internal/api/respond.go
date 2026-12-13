@@ -66,6 +66,14 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeProblem(w, notFound())
 		return
 	}
+	if errors.Is(err, store.ErrUnavailable) {
+		s.log.Warn("database unavailable", "method", r.Method, "path", r.URL.Path, "err", err)
+		w.Header().Set("Retry-After", "5")
+		writeProblem(w, &problem{Status: http.StatusServiceUnavailable, Title: "Database unavailable",
+			Detail: "The database is not answering, possibly while it switches to a standby. Try again in a few seconds.",
+			Code:   "database_unavailable"})
+		return
+	}
 	s.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 	writeProblem(w, &problem{Status: http.StatusInternalServerError, Title: "Server error",
 		Detail: "Something went wrong on the server. The details are in the server log."})

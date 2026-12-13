@@ -64,6 +64,10 @@ func serve() int {
 		log.Error("database password is not set (MAILDAEMON_DB_PASSWORD or /run/secrets/maildaemon_db_password)")
 		return 1
 	}
+	if cfg.DB.Clustered() && cfg.DB.UnverifiedTLS() {
+		log.Warn("several database servers are configured but the connection to them is not verified; set MAILDAEMON_DB_SSLMODE to verify-full (or at least require)",
+			"sslmode", cfg.DB.SSLMode)
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		log.Error("data directory is not writable", "dir", cfg.DataDir, "err", err)
 		return 1

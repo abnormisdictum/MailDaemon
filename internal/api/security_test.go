@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -309,4 +311,22 @@ func TestMFAEnforcementAndPasskeys(t *testing.T) {
 	var users []store.User
 	admin.expect(200, "GET", "/admin/users", nil, &users)
 	admin.expect(400, "POST", "/admin/users/"+users[0].ID+"/mfa-reset", nil, nil) // self
+}
+
+func TestStrictTransportSecurityOnlyOverHTTPS(t *testing.T) {
+	h := securityHeaders(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	get := func(https bool) http.Header {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r = r.WithContext(context.WithValue(r.Context(), clientKey{}, requester{ip: "192.0.2.1", https: https}))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Header()
+	}
+	if got := get(true).Get("Strict-Transport-Security"); got != hsts {
+		t.Fatalf("over HTTPS: %q", got)
+	}
+	// Sent over plain HTTP it would be ignored by browsers, and would only mislead.
+	if got := get(false).Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("over HTTP: %q", got)
+	}
 }

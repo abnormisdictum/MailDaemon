@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,19 +36,72 @@ type DB struct {
 	SSLMode  string
 }
 
-// Addr returns host:port.
-func (d DB) Addr() string { return net.JoinHostPort(d.Host, d.Port) }
+// Hosts returns the database servers in the order they are tried. A
+// single value is the usual case; several, separated by commas, are the
+// members of a replicated cluster, and the app uses whichever is the primary.
+func (d DB) Hosts() []string { return splitList(d.Host) }
 
-// DSN returns a postgres:// URL with every part escaped.
-func (d DB) DSN() string {
-	u := url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(d.User, d.Password),
-		Host:     d.Addr(),
-		Path:     "/" + d.Name,
-		RawQuery: url.Values{"sslmode": {d.SSLMode}}.Encode(),
+// Ports returns one port for every host.
+func (d DB) Ports() []string {
+	ports := splitList(d.Port)
+	n := len(d.Hosts())
+	if len(ports) == 1 {
+		for len(ports) < n {
+			ports = append(ports, ports[0])
+		}
 	}
-	return u.String()
+	return ports
+}
+
+// Addr returns host:port of the first server.
+func (d DB) Addr() string {
+	h, p := d.Hosts(), d.Ports()
+	if len(h) == 0 || len(p) == 0 {
+		return net.JoinHostPort(d.Host, d.Port)
+	}
+	return net.JoinHostPort(h[0], p[0])
+}
+
+// Clustered reports whether more than one database server is configured.
+func (d DB) Clustered() bool { return len(d.Hosts()) > 1 }
+
+// UnverifiedTLS reports whether the connection may be unencrypted or may go
+// to an impostor, which matters most when the servers are on other machines.
+func (d DB) UnverifiedTLS() bool { return d.SSLMode == "disable" || d.SSLMode == "prefer" }
+
+// DSN returns a key/value connection string with every value quoted. It
+// lists all servers and asks for the one that accepts writes, so a failover
+// to a standby needs no change here.
+func (d DB) DSN() string {
+	pairs := [][2]string{
+		{"host", strings.Join(d.Hosts(), ",")},
+		{"port", strings.Join(d.Ports(), ",")},
+		{"user", d.User},
+		{"password", d.Password},
+		{"dbname", d.Name},
+		{"sslmode", d.SSLMode},
+		{"target_session_attrs", "read-write"},
+		{"connect_timeout", "5"},
+	}
+	parts := make([]string, len(pairs))
+	for i, kv := range pairs {
+		parts[i] = kv[0] + "=" + quoteDSN(kv[1])
+	}
+	return strings.Join(parts, " ")
+}
+
+var dsnEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+func quoteDSN(v string) string { return "'" + dsnEscaper.Replace(v) + "'" }
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // Configured reports whether enough is set to attempt a connection.
@@ -109,15 +161,34 @@ func (c Config) validate() error {
 	if !filepath.IsAbs(c.DataDir) {
 		errs = append(errs, fmt.Errorf("MAILDAEMON_DATA_DIR: must be an absolute path, got %q", c.DataDir))
 	}
-	if !validPort(c.DB.Port) {
-		errs = append(errs, fmt.Errorf("MAILDAEMON_DB_PORT: invalid port %q", c.DB.Port))
-	}
+	errs = append(errs, c.DB.validateServers()...)
 	switch c.DB.SSLMode {
 	case "disable", "prefer", "require", "verify-ca", "verify-full":
 	default:
 		errs = append(errs, fmt.Errorf("MAILDAEMON_DB_SSLMODE: unsupported value %q", c.DB.SSLMode))
 	}
 	return errors.Join(errs...)
+}
+
+// validateServers checks the host and port lists.
+func (d DB) validateServers() []error {
+	var errs []error
+	hosts, ports := splitList(d.Host), splitList(d.Port)
+	if len(hosts) == 0 {
+		errs = append(errs, errors.New("MAILDAEMON_DB_HOST: no host given"))
+	}
+	for _, p := range ports {
+		if !validPort(p) {
+			errs = append(errs, fmt.Errorf("MAILDAEMON_DB_PORT: invalid port %q", p))
+		}
+	}
+	if len(ports) == 0 {
+		errs = append(errs, errors.New("MAILDAEMON_DB_PORT: no port given"))
+	}
+	if len(ports) > 1 && len(ports) != len(hosts) {
+		errs = append(errs, errors.New("MAILDAEMON_DB_PORT: give one port for all hosts, or one for each"))
+	}
+	return errs
 }
 
 func validPort(p string) bool {
