@@ -115,6 +115,9 @@ services:
   # A dump of the database every day, kept for two weeks (see README: back up
   # the app-data volume too, it holds the key that unseals stored passwords).
   backup:
+    build:
+      context: .
+      dockerfile: Dockerfile.patroni
     image: maildaemon-patroni:local
     entrypoint: ["/backup.sh"]
     restart: unless-stopped
