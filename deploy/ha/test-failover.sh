@@ -46,6 +46,15 @@ api() { # METHOD PATH [JSON]
 	fi
 }
 
+# new_primary succeeds once the surviving node reports a leader other than $OLD
+# (until the old leader's key expires, it still names the dead node).
+new_primary() {
+	local other l
+	other=$([ "$OLD" = pg1 ] && echo pg2 || echo pg1)
+	l=$(members "$other" | jq -r '.[] | select(.Role=="Leader" and .State=="running") | .Member' 2>/dev/null || true)
+	[ -n "$l" ] && [ "$l" != "$OLD" ]
+}
+
 ready() { [ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$BASE/readyz")" = 200 ]; }
 has_leader() { [ -n "$(leader)" ]; }
 signed_in_as_admin() { api GET /api/v1/me | head -n1 | jq -e --arg e "$EMAIL" '.user.email == $e'; }
@@ -75,7 +84,7 @@ docker compose kill "$OLD"
 KILLED=$SECONDS
 
 log "the app must recover by itself"
-wait_until 120 "a new primary" bash -c "[ -n \"\$(docker compose exec -T $([ "$OLD" = pg1 ] && echo pg2 || echo pg1) /opt/patroni/bin/patronictl -c /tmp/patroni.yml list --format json | jq -r '.[] | select(.Role==\"Leader\" and .State==\"running\") | .Member')\" ]"
+wait_until 120 "a new primary" new_primary
 NEW=$(leader)
 [ -n "$NEW" ] && [ "$NEW" != "$OLD" ] || die "no new primary (old $OLD, new '$NEW')"
 log "new primary is $NEW, $((SECONDS - KILLED))s after the kill"
