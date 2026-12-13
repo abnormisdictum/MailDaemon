@@ -51,6 +51,30 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
+  failover:
+    # Starts the replicated database (deploy/ha), kills the primary and checks
+    # that the app recovers by itself with its data intact.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the app image
+        run: docker build -t maildaemon:ci .
+
+      - name: Kill the primary database
+        working-directory: deploy/ha
+        env:
+          MAILDAEMON_IMAGE: maildaemon:ci
+        run: ./test-failover.sh
+
+      - name: Logs
+        if: failure()
+        working-directory: deploy/ha
+        run: docker compose logs --no-color --tail=200
+
   image:
     needs: test
     runs-on: ubuntu-latest
