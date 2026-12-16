@@ -1,6 +1,6 @@
 # A PostgreSQL 18 node with pgvector and Patroni, which decides which node is
 # the primary and promotes the standby when the primary fails.
-FROM pgvector/pgvector:pg18
+FROM pgvector/pgvector:pg18-trixie
 
 USER root
 RUN apt-get update \

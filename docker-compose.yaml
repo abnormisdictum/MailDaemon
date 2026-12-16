@@ -36,7 +36,7 @@ services:
     logging: *logging
 
   db:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg18-trixie
     restart: unless-stopped
     env_file: .env
     configs:

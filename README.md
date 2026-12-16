@@ -81,6 +81,20 @@ To restore, start an empty cluster, stop the app, and run `pg_restore --clean --
 
 The database and etcd ports are not published. etcd and Patroni's read-only API have no authentication, so keep that Compose network private; Patroni's cluster-changing calls need the `patroni` login (the `POSTGRES_PASSWORD`).
 
+## Database image and the "collation version mismatch" warning
+
+The database image is pinned to one Debian release (`pg18-trixie`), because PostgreSQL sorts text with the operating system's library. If the library changes under an existing database, PostgreSQL warns every few seconds (`database "maildaemon" has a collation version mismatch`) and text indexes may be out of order. This happened when the floating `pg18` tag moved from Debian 12 (glibc 2.36) to Debian 13 (2.41).
+
+To clear the warning once, with the app stopped (`docker compose stop app`), take a backup first, then rebuild the indexes and record the new library version in all three databases:
+
+```
+docker compose exec db psql -U maildaemon -d maildaemon -c 'REINDEX DATABASE maildaemon' -c 'ALTER DATABASE maildaemon REFRESH COLLATION VERSION'
+docker compose exec db psql -U maildaemon -d postgres -c 'REINDEX DATABASE postgres' -c 'ALTER DATABASE postgres REFRESH COLLATION VERSION' -c 'ALTER DATABASE template1 REFRESH COLLATION VERSION'
+docker compose start app
+```
+
+When you change the database image to another Debian release, do this again.
+
 ## Security model of the deployment
 
 | | app | db |
