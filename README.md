@@ -88,8 +88,8 @@ The database image is pinned to one Debian release (`pg18-trixie`), because Post
 To clear the warning once, with the app stopped (`docker compose stop app`), take a backup first, then rebuild the indexes and record the new library version in all three databases:
 
 ```
-docker compose exec db psql -U maildaemon -d maildaemon -c 'REINDEX DATABASE maildaemon' -c 'ALTER DATABASE maildaemon REFRESH COLLATION VERSION'
-docker compose exec db psql -U maildaemon -d postgres -c 'REINDEX DATABASE postgres' -c 'ALTER DATABASE postgres REFRESH COLLATION VERSION' -c 'ALTER DATABASE template1 REFRESH COLLATION VERSION'
+docker compose exec db psql -U postgres -d maildaemon -c 'REINDEX DATABASE maildaemon' -c 'ALTER DATABASE maildaemon REFRESH COLLATION VERSION'
+docker compose exec db psql -U postgres -d postgres -c 'REINDEX DATABASE postgres' -c 'ALTER DATABASE postgres REFRESH COLLATION VERSION' -c 'ALTER DATABASE template1 REFRESH COLLATION VERSION'
 docker compose start app
 ```
 
