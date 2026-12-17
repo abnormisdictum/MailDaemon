@@ -571,6 +571,13 @@ their existing accounts:
   token each time. Servers without IDLE, and POP3, use the schedule; the
   account's settings say which applies. Some providers allow only about 10 to
   15 connections per mailbox, which is why watching every folder is optional.
+- **Notifications do not wait for a whole sync:** the inbox is synced first,
+  and its new mail goes to rules and phone notifications as soon as it is
+  stored, before the other folders are looked at and before read state is
+  compared. On servers without CONDSTORE, which cannot say what changed, the
+  read state of a folder with more than 2000 messages is compared at most
+  every 5 minutes (smaller folders at every sync); until then a message read
+  on another device can show as unread. Up to 8 accounts sync at once.
 - **Sending:** through each account's own SMTP server.
 - **Deleted on the server:** messages deleted on the server are kept in
   MailDaemon.

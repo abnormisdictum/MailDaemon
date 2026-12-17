@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/mailclient"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -177,14 +178,36 @@ func (w *Worker) applyPOP3Ops(ctx context.Context, a store.MailAccount, c *mailc
 // refreshFlags copies read state and stars (\Flagged) from the server for
 // messages already downloaded. With CONDSTORE it runs only when something
 // changed.
+// Without CONDSTORE the server cannot say what changed, so every refresh
+// reads the flags of every message. In a big folder that is done at most this
+// often, so that the sync after each new message stays short; read state
+// changed elsewhere shows up within this time.
+const (
+	bigFolder      = 2000
+	bigFolderFlags = 5 * time.Minute
+)
+
+// flagsFresh reports whether a big folder's flags were refreshed recently.
+func (w *Worker) flagsFresh(mailboxID string, exists int64) bool {
+	if exists <= bigFolder {
+		return false
+	}
+	at, ok := w.flagsAt.Load(mailboxID)
+	return ok && time.Since(at.(time.Time)) < bigFolderFlags
+}
+
 func (w *Worker) refreshFlags(ctx context.Context, c *mailclient.IMAP, mb *store.Mailbox, status *mailclient.MailboxStatus, st *stats) error {
 	if status.HighestModSeq != 0 && status.HighestModSeq == mb.ModSeq {
+		return nil
+	}
+	if status.HighestModSeq == 0 && w.flagsFresh(mb.ID, status.Exists) {
 		return nil
 	}
 	flags, err := c.FetchFlags()
 	if err != nil {
 		return err
 	}
+	w.flagsAt.Store(mb.ID, time.Now())
 	uids := make([]int64, 0, len(flags))
 	seen := make([]bool, 0, len(flags))
 	flagged := make([]bool, 0, len(flags))

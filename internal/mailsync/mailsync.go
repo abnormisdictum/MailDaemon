@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	concurrency = 4
+	concurrency = 8 // accounts syncing at once; a slow account must not hold up the others' notifications
 	syncTimeout = 30 * time.Minute
 	fetchChunk  = 100
 )
@@ -43,6 +43,7 @@ type Worker struct {
 	idleMu   sync.Mutex
 	watchers map[string]*watcher // account id -> its open IDLE connections (idle.go)
 	again    sync.Map            // account id -> struct{}: changed while a sync ran
+	flagsAt  sync.Map            // mailbox id -> time of its last full flag refresh (servers without CONDSTORE)
 
 	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
 	MicrosoftAuthority string
@@ -157,13 +158,7 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 			w.log.Warn("cannot record sync result", "account", a.ID, "err", err)
 		}
 	}
-	if w.OnStored != nil {
-		for ids := stats.ids; len(ids) > 0; {
-			n := min(500, len(ids))
-			w.OnStored(context.WithoutCancel(ctx), a, ids[:n])
-			ids = ids[n:]
-		}
-	}
+	w.announce(ctx, a, stats.ids[stats.announced:], start)
 	if stats.stored > 0 && w.OnNewMail != nil {
 		w.OnNewMail()
 	}
@@ -200,6 +195,29 @@ type stats struct {
 	stored, skipped int
 	flags           bool     // read state and stars were copied from the server
 	ids             []string // stored messages
+	announced       int      // how many of ids rules and notifications have been told about
+	started         time.Time
+}
+
+// flushStored tells rules and notifications about the messages stored since
+// the last time, at once: a folder's new mail does not wait for the sync of
+// the folders after it.
+func (w *Worker) flushStored(ctx context.Context, a store.MailAccount, st *stats) {
+	ids := st.ids[st.announced:]
+	st.announced = len(st.ids)
+	w.announce(ctx, a, ids, st.started)
+}
+
+func (w *Worker) announce(ctx context.Context, a store.MailAccount, ids []string, since time.Time) {
+	if w.OnStored == nil || len(ids) == 0 {
+		return
+	}
+	w.log.Info("new mail announced", "account", a.ID, "new", len(ids), "seconds_into_sync", time.Since(since).Seconds())
+	for len(ids) > 0 {
+		n := min(500, len(ids))
+		w.OnStored(context.WithoutCancel(ctx), a, ids[:n])
+		ids = ids[n:]
+	}
 }
 
 // Microsoft returns the Microsoft app registration from the platform settings.
@@ -439,7 +457,7 @@ func isAllMail(attrs []string) bool {
 }
 
 func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient.Dialer, ep mailclient.Endpoint, maxBytes int64) (stats, error) {
-	var st stats
+	st := stats{started: time.Now()}
 	c, err := mailclient.DialIMAP(ctx, d, ep, maxBytes)
 	if err != nil {
 		return st, fmt.Errorf("IMAP: %w", err)
@@ -464,9 +482,7 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	if err != nil {
 		return st, fmt.Errorf("IMAP: cannot list folders: %w", err)
 	}
-	// All Mail last, so that its copies of messages in other folders are
-	// recognized and only messages in no other folder are stored from it.
-	sort.SliceStable(boxes, func(i, j int) bool { return !isAllMail(boxes[i].Attributes) && isAllMail(boxes[j].Attributes) })
+	sort.SliceStable(boxes, func(i, j int) bool { return syncRank(boxes[i]) < syncRank(boxes[j]) })
 	var problems []string
 	for _, b := range boxes {
 		if ctx.Err() != nil {
@@ -496,6 +512,20 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 		return st, fmt.Errorf("IMAP: some folders failed: %s", strings.Join(problems, "; "))
 	}
 	return st, nil
+}
+
+// syncRank is the order folders are synced in: the inbox first, where mail
+// people wait for arrives, and All Mail last, so that its copies of
+// messages in other folders are recognized and only messages in no other
+// folder are stored from it.
+func syncRank(b mailclient.ImapMailbox) int {
+	switch {
+	case mailboxRole(b.Name, b.Attributes) == "inbox":
+		return 0
+	case isAllMail(b.Attributes):
+		return 2
+	}
+	return 1
 }
 
 // isConnErr reports errors after which the connection cannot be reused.
@@ -528,16 +558,28 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 	if status.Exists == 0 {
 		return save(lastUID)
 	}
+	// New mail first, and announced at once: the flag refresh below can take
+	// long in a big folder.
+	if status.UIDNext == 0 || status.UIDNext > lastUID+1 {
+		uids, err := c.UIDsFrom(lastUID + 1)
+		if err != nil {
+			return err
+		}
+		if err := w.fetchNew(ctx, a, c, mb, uids, maxBytes, st, save); err != nil {
+			return err
+		}
+		w.flushStored(ctx, a, st)
+	}
 	if err := w.refreshFlags(ctx, c, mb, status, st); err != nil {
 		return err
 	}
-	if status.UIDNext > 0 && status.UIDNext <= lastUID+1 {
-		return save(lastUID)
-	}
-	uids, err := c.UIDsFrom(lastUID + 1)
-	if err != nil {
-		return err
-	}
+	return save(lastUID)
+}
+
+// fetchNew downloads and stores the messages with these UIDs, in chunks,
+// saving the folder's position after each.
+func (w *Worker) fetchNew(ctx context.Context, a store.MailAccount, c *mailclient.IMAP, mb *store.Mailbox, uids []int64,
+	maxBytes int64, st *stats, save func(uid int64) error) error {
 	for len(uids) > 0 {
 		chunk := uids[:min(fetchChunk, len(uids))]
 		uids = uids[len(chunk):]
@@ -601,7 +643,7 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 			}
 		}
 	}
-	return save(lastUID)
+	return nil
 }
 
 func sha(b []byte) []byte {
@@ -621,7 +663,7 @@ func hasFlag(flags []string, f string) bool {
 // ---- POP3 ----
 
 func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient.Dialer, ep mailclient.Endpoint, maxBytes int64) (stats, error) {
-	var st stats
+	st := stats{started: time.Now()}
 	c, err := mailclient.DialPOP3(ctx, d, ep)
 	if err != nil {
 		return st, fmt.Errorf("POP3: %w", err)
