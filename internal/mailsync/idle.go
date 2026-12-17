@@ -330,10 +330,47 @@ func (w *Worker) idleOnce(ctx context.Context, a store.MailAccount, folder strin
 				return nil
 			case <-time.After(idleSettle):
 			}
+			w.fastFolder(ctx, a, c, folder)
 			w.requestSync(a.ID)
 		}
 	}
 	return nil
+}
+
+// fastFolder stores the new mail of the folder that changed over the
+// watcher's own connection, so it is announced within a second or two. It
+// does nothing else: the full sync that follows copies flags, other folders
+// and queued changes. It skips when a sync of the account is running, which
+// then finds the mail itself.
+func (w *Worker) fastFolder(ctx context.Context, a store.MailAccount, c *mailclient.IMAP, folder string) {
+	if _, busy := w.running.LoadOrStore(a.ID, struct{}{}); busy {
+		return
+	}
+	defer w.running.Delete(a.ID)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	_, maxBytes, err := w.Policy(ctx)
+	var mb *store.Mailbox
+	if err == nil {
+		err = w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+			mb, err = tx.MailboxByRemote(a.ID, folder)
+			return err
+		})
+	}
+	if err != nil || mb == nil {
+		return
+	}
+	st := stats{started: time.Now()}
+	if _, _, err := w.syncNewMail(ctx, a, c, mb, maxBytes, &st); err != nil {
+		w.log.Info("quick sync of a folder failed, the full sync follows", "account", a.ID, "folder", folder, "err", err)
+		return
+	}
+	if st.stored > 0 && w.OnNewMail != nil {
+		w.OnNewMail()
+	}
+	if st.stored > 0 && w.OnChanged != nil {
+		w.OnChanged(a)
+	}
 }
 
 // requestSync syncs an account now. A sync that is running may have missed

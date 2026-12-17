@@ -578,6 +578,11 @@ their existing accounts:
   read state of a folder with more than 2000 messages is compared at most
   every 5 minutes (smaller folders at every sync); until then a message read
   on another device can show as unread. Up to 8 accounts sync at once.
+- **Instant delivery is quick:** when the server announces new mail in a
+  watched folder, only that folder is stored, over the connection that
+  listens, and announced within a second or two. The full sync follows for
+  everything else. Mail stored but not announced because the server stopped
+  in between (up to an hour old) is announced at the next start.
 - **Sending:** through each account's own SMTP server.
 - **Deleted on the server:** messages deleted on the server are kept in
   MailDaemon.

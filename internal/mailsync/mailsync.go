@@ -76,6 +76,7 @@ func (w *Worker) Kick() {
 
 // Run schedules syncs until ctx ends.
 func (w *Worker) Run(ctx context.Context) {
+	w.announceMissed(ctx)
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -216,7 +217,37 @@ func (w *Worker) announce(ctx context.Context, a store.MailAccount, ids []string
 	for len(ids) > 0 {
 		n := min(500, len(ids))
 		w.OnStored(context.WithoutCancel(ctx), a, ids[:n])
+		w.markAnnounced(ids[:n])
 		ids = ids[n:]
+	}
+}
+
+func (w *Worker) markAnnounced(ids []string) {
+	if err := w.store.Tx(context.Background(), store.SystemScope(), func(tx *store.Tx) error { return tx.MarkAnnounced(ids) }); err != nil {
+		w.log.Warn("cannot record announced mail", "err", err)
+	}
+}
+
+// announceMissed announces mail that was stored but not announced because
+// the server stopped in between.
+func (w *Worker) announceMissed(ctx context.Context) {
+	var missed map[string][]string
+	if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+		missed, err = tx.UnannouncedMail()
+		return err
+	}); err != nil {
+		w.log.Warn("cannot look for unannounced mail", "err", err)
+		return
+	}
+	for id, ids := range missed {
+		var a *store.MailAccount
+		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) (err error) {
+			a, err = tx.MailAccountByID(id)
+			return err
+		}); err != nil {
+			continue
+		}
+		w.announce(ctx, *a, ids, time.Now())
 	}
 }
 
@@ -536,16 +567,31 @@ func isConnErr(err error) bool {
 }
 
 func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailclient.IMAP, mb *store.Mailbox, maxBytes int64, st *stats) error {
+	status, save, err := w.syncNewMail(ctx, a, c, mb, maxBytes, st)
+	if err != nil || status.Exists == 0 {
+		return err
+	}
+	if err := w.refreshFlags(ctx, c, mb, status, st); err != nil {
+		return err
+	}
+	return save(0)
+}
+
+// syncNewMail opens a folder, stores its new messages and announces them at
+// once: the flag refresh that follows can take long in a big folder. It
+// returns the folder's status and a function that saves its position.
+func (w *Worker) syncNewMail(ctx context.Context, a store.MailAccount, c *mailclient.IMAP, mb *store.Mailbox,
+	maxBytes int64, st *stats) (*mailclient.MailboxStatus, func(uid int64) error, error) {
 	status, err := c.Examine(mb.RemoteName)
 	if err != nil {
-		return err
+		return status, nil, err
 	}
 	lastUID := mb.LastUID
 	if mb.UIDValidity != 0 && status.UIDValidity != mb.UIDValidity {
 		// UIDs were reset on the server: forget them, keep the messages, and
 		// match re-downloaded copies by content instead of storing duplicates.
 		if err := w.store.Tx(ctx, store.SystemScope(), func(tx *store.Tx) error { return tx.ClearUIDs(mb.ID) }); err != nil {
-			return err
+			return status, nil, err
 		}
 		lastUID = 0
 	}
@@ -556,24 +602,19 @@ func (w *Worker) syncFolder(ctx context.Context, a store.MailAccount, c *mailcli
 		})
 	}
 	if status.Exists == 0 {
-		return save(lastUID)
+		return status, save, save(0)
 	}
-	// New mail first, and announced at once: the flag refresh below can take
-	// long in a big folder.
 	if status.UIDNext == 0 || status.UIDNext > lastUID+1 {
 		uids, err := c.UIDsFrom(lastUID + 1)
 		if err != nil {
-			return err
+			return status, save, err
 		}
 		if err := w.fetchNew(ctx, a, c, mb, uids, maxBytes, st, save); err != nil {
-			return err
+			return status, save, err
 		}
 		w.flushStored(ctx, a, st)
 	}
-	if err := w.refreshFlags(ctx, c, mb, status, st); err != nil {
-		return err
-	}
-	return save(lastUID)
+	return status, save, nil
 }
 
 // fetchNew downloads and stores the messages with these UIDs, in chunks,

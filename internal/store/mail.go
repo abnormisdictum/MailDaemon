@@ -233,6 +233,19 @@ func (t *Tx) UpsertMailbox(tenantID, userID string, mb *Mailbox) error {
 	).Scan(&mb.ID, &mb.UIDValidity, &mb.LastUID, &mb.ModSeq))
 }
 
+// MailboxByRemote finds an account's mailbox by its name on the server, with
+// its sync state. It is nil when the folder was not synced yet.
+func (t *Tx) MailboxByRemote(accountID, remote string) (*Mailbox, error) {
+	mb := Mailbox{AccountID: accountID, RemoteName: remote}
+	err := t.queryRow(`SELECT id, name, delimiter, attributes, role, local, uidvalidity, last_uid, highest_modseq
+		FROM mailboxes WHERE account_id = $1 AND remote_name = $2`, accountID, remote).
+		Scan(&mb.ID, &mb.Name, &mb.Delimiter, pq.Array(&mb.Attributes), &mb.Role, &mb.Local, &mb.UIDValidity, &mb.LastUID, &mb.ModSeq)
+	if errors.Is(mapErr(err), ErrNotFound) {
+		return nil, nil
+	}
+	return &mb, mapErr(err)
+}
+
 // SetMailboxState stores IMAP sync progress.
 func (t *Tx) SetMailboxState(id string, uidValidity, lastUID int64) error {
 	_, err := t.exec(`UPDATE mailboxes SET uidvalidity = $2, last_uid = $3 WHERE id = $1`, id, uidValidity, lastUID)
@@ -1134,4 +1147,31 @@ func hasFlag(flags []string, f string) bool {
 		}
 	}
 	return false
+}
+
+// MarkAnnounced records that rules and notifications were told about messages.
+func (t *Tx) MarkAnnounced(ids []string) error {
+	_, err := t.exec(`UPDATE messages SET announced_at = now() WHERE id = ANY ($1::uuid[])`, pq.Array(ids))
+	return err
+}
+
+// UnannouncedMail returns, by account, the messages downloaded within the
+// last hour that rules and notifications were never told about.
+func (t *Tx) UnannouncedMail() (map[string][]string, error) {
+	rows, err := t.query(`SELECT account_id, id FROM messages WHERE announced_at IS NULL
+		AND received_at > now() - interval '1 hour' AND (remote_uid IS NOT NULL OR pop3_uidl IS NOT NULL)
+		ORDER BY received_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var account, id string
+		if err := rows.Scan(&account, &id); err != nil {
+			return nil, err
+		}
+		out[account] = append(out[account], id)
+	}
+	return out, rows.Err()
 }
