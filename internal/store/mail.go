@@ -255,11 +255,35 @@ func (t *Tx) MailboxByID(id string) (*Mailbox, error) {
 
 // ServerSentMailbox returns the account's Sent folder on the server, if known.
 func (t *Tx) ServerSentMailbox(accountID string) (*Mailbox, error) {
+	return t.ServerMailboxByRole(accountID, "sent")
+}
+
+// ServerMailboxByRole returns the account's folder on the server with a role
+// ("sent", "drafts" …), if known.
+func (t *Tx) ServerMailboxByRole(accountID, role string) (*Mailbox, error) {
 	var mb Mailbox
 	err := t.queryRow(`SELECT id, account_id, remote_name, name, role, local FROM mailboxes
-		WHERE account_id = $1 AND role = 'sent' AND NOT local ORDER BY created_at LIMIT 1`, accountID).
+		WHERE account_id = $1 AND role = $2 AND NOT local ORDER BY created_at LIMIT 1`, accountID, role).
 		Scan(&mb.ID, &mb.AccountID, &mb.RemoteName, &mb.Name, &mb.Role, &mb.Local)
 	return &mb, mapErr(err)
+}
+
+// MessageTexts returns the text of messages by id, for finding words in it.
+func (t *Tx) MessageTexts(ids []string) (map[string]string, error) {
+	rows, err := t.query(`SELECT id, text_body FROM messages WHERE id = ANY ($1::uuid[])`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, text string
+		if err := rows.Scan(&id, &text); err != nil {
+			return nil, err
+		}
+		out[id] = text
+	}
+	return out, rows.Err()
 }
 
 // ListMailboxes lists a user's mailboxes with message counts.

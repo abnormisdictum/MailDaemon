@@ -114,14 +114,29 @@ func (s *Server) getPrefs(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) savePrefs(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
-	var req store.Prefs
-	if err := decode(w, r, &req); err != nil {
+	// A client that does not know mcp_write leaves it as it is.
+	var in struct {
+		store.Prefs
+		MCPWrite *bool `json:"mcp_write"`
+	}
+	if err := decode(w, r, &in); err != nil {
 		return err
 	}
+	req := in.Prefs
 	if len(req.AIScope.Accounts)+len(req.AIScope.Mailboxes) > 500 {
 		return badRequest("ai_scope", "Choose at most 500 accounts and folders.")
 	}
+	changed := false
 	err := s.withMail(r, func(tx *store.Tx) error {
+		old, err := tx.UserPrefs(p.User.ID, p.User.TenantID)
+		if err != nil {
+			return err
+		}
+		req.MCPWrite = old.MCPWrite
+		if in.MCPWrite != nil {
+			req.MCPWrite = *in.MCPWrite
+		}
+		changed = req.MCPWrite != old.MCPWrite
 		// Every account and folder named must be the user's.
 		for _, id := range req.AIScope.Accounts {
 			if _, err := tx.MailAccountByID(id); err != nil {
@@ -137,6 +152,12 @@ func (s *Server) savePrefs(w http.ResponseWriter, r *http.Request) error {
 	})
 	if err != nil {
 		return err
+	}
+	if changed {
+		event := map[bool]string{true: "mcp.write_allowed", false: "mcp.write_refused"}[req.MCPWrite]
+		if err := s.auditUser(r, event, ""); err != nil {
+			return err
+		}
 	}
 	if req.AIAutoTag && s.tagger != nil {
 		s.tagger.Kick()

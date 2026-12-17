@@ -109,14 +109,16 @@ func (s *MailScope) clause(alias string, arg func(any) string) string {
 type Prefs struct {
 	AIAutoTag bool      `json:"ai_auto_tag"`
 	AIScope   MailScope `json:"ai_scope"`
+	// MCPWrite lets outside AI clients (MCP) change mail, not only read it.
+	MCPWrite bool `json:"mcp_write"`
 }
 
 // UserPrefs returns a user's preferences (defaults if never saved).
 func (t *Tx) UserPrefs(userID, tenantID string) (*Prefs, error) {
 	p := Prefs{AIScope: MailScope{Accounts: []string{}, Mailboxes: []string{}}}
-	err := t.queryRow(`SELECT ai_auto_tag, ai_scope_accounts::text[], ai_scope_mailboxes::text[] FROM user_prefs
+	err := t.queryRow(`SELECT ai_auto_tag, ai_scope_accounts::text[], ai_scope_mailboxes::text[], mcp_write FROM user_prefs
 		WHERE user_id = $1 AND tenant_id = $2`, userID, tenantID).
-		Scan(&p.AIAutoTag, pq.Array(&p.AIScope.Accounts), pq.Array(&p.AIScope.Mailboxes))
+		Scan(&p.AIAutoTag, pq.Array(&p.AIScope.Accounts), pq.Array(&p.AIScope.Mailboxes), &p.MCPWrite)
 	if err := mapErr(err); err != nil && err != ErrNotFound {
 		return nil, err
 	}
@@ -132,11 +134,12 @@ func (t *Tx) SaveUserPrefs(userID, tenantID string, p *Prefs) error {
 	if mbx == nil {
 		mbx = []string{}
 	}
-	_, err := t.exec(`INSERT INTO user_prefs (user_id, tenant_id, ai_auto_tag, ai_scope_accounts, ai_scope_mailboxes)
-		VALUES ($1, $2, $3, $4::uuid[], $5::uuid[])
+	_, err := t.exec(`INSERT INTO user_prefs (user_id, tenant_id, ai_auto_tag, ai_scope_accounts, ai_scope_mailboxes, mcp_write)
+		VALUES ($1, $2, $3, $4::uuid[], $5::uuid[], $6)
 		ON CONFLICT (user_id, tenant_id) DO UPDATE SET ai_auto_tag = EXCLUDED.ai_auto_tag,
-			ai_scope_accounts = EXCLUDED.ai_scope_accounts, ai_scope_mailboxes = EXCLUDED.ai_scope_mailboxes, updated_at = now()`,
-		userID, tenantID, p.AIAutoTag, pq.Array(acc), pq.Array(mbx))
+			ai_scope_accounts = EXCLUDED.ai_scope_accounts, ai_scope_mailboxes = EXCLUDED.ai_scope_mailboxes,
+			mcp_write = EXCLUDED.mcp_write, updated_at = now()`,
+		userID, tenantID, p.AIAutoTag, pq.Array(acc), pq.Array(mbx), p.MCPWrite)
 	return mapErr(err)
 }
 

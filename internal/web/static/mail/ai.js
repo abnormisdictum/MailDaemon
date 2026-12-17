@@ -225,6 +225,10 @@ export async function aiSettingsCard() {
       ? "The AI reads each new message as it arrives (in the folders it may read) and adds up to three tags and an importance. Older mail is not changed."
       : "Your administrator has turned automatic tagging off." });
 
+  const mcpWrite = field({ label: "Let AI clients (MCP) change my mail", name: "mcp_write", type: "checkbox", value: prefs.mcp_write,
+    help: "Outside AI clients you connected under AI clients (MCP) may then mark messages read or unread, tag them, move them and save draft replies. " +
+      "They can never delete or send mail: drafts are only saved for you to send. Turn this off and they can only read." });
+
   const tree = h("div", { class: "scope-tree" });
   const mode = (v, label) => h("label", { class: "radio" }, h("input", { type: "radio", name: "scope_mode", value: v, checked: (v === "some") === limited }), label);
   const drawTree = (on) => {
@@ -248,6 +252,7 @@ export async function aiSettingsCard() {
 
   const form = h("form", null, formError(),
     autoTag,
+    mcpWrite,
     h("fieldset", { class: "field plain-fieldset" },
       h("legend", null, "What the AI may read"),
       mode("all", "All my mail"),
@@ -261,7 +266,7 @@ export async function aiSettingsCard() {
 
   bindForm(form, async (v) => {
     const some = form.querySelector('input[name="scope_mode"]:checked').value === "some";
-    const body = { ai_auto_tag: v.ai_auto_tag ?? prefs.ai_auto_tag, ai_scope: some
+    const body = { ai_auto_tag: v.ai_auto_tag ?? prefs.ai_auto_tag, mcp_write: v.mcp_write ?? prefs.mcp_write, ai_scope: some
       ? { accounts: [...scope.accounts], mailboxes: [...scope.mailboxes].filter((id) => !scope.accounts.has(boxes.find((b) => b.id === id)?.account_id)) }
       : { accounts: [], mailboxes: [] } };
     if (some && !body.ai_scope.accounts.length && !body.ai_scope.mailboxes.length) {

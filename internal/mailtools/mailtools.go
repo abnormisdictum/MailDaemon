@@ -1,8 +1,10 @@
-// Package mailtools gives an AI model read-only tools over one user's mail:
-// search, count, read, and list folders. The Ask AI assistant offers them to
-// LocalAI through function calling, and the MCP endpoint to outside AI
-// clients. Every call runs in the user's database scope (row-level
-// security) and only sees the mail the user lets the AI use.
+// Package mailtools gives an AI model tools over one user's mail. Tools()
+// are the four read-only ones the Ask AI assistant offers to LocalAI through
+// function calling: search, count, read, and list folders. The MCP endpoint
+// offers outside AI clients these and more (see Available): finding words
+// in messages, attachments, and, when the user allows it, changes. Every
+// call runs in the user's database scope (row-level security) and only sees
+// the mail the user lets the AI use.
 package mailtools
 
 import (
@@ -38,6 +40,9 @@ type Env struct {
 	Scope    *store.MailScope // the mail the AI may use; nil for all
 	Loc      *time.Location   // for dates in and out; nil for UTC
 	Refs     *Refs            // numbers messages for citations; may be nil
+
+	AllowWrite bool   // the user lets this client change mail (the write tools)
+	Kick       func() // wakes the sync worker after a change the server must follow; may be nil
 
 	once     sync.Once
 	boxes    map[string]store.Mailbox
@@ -180,16 +185,38 @@ type Tool struct {
 	Title       string
 	Description string
 	Input       map[string]any
+	Write       bool // changes mail: offered and run only with Env.AllowWrite
 	run         func(ctx context.Context, e *Env, args json.RawMessage) (any, error)
 }
 
-// Tools lists the tools, in the order they are offered.
+// Tools lists the read-only tools of the Ask AI assistant, in the order they
+// are offered.
 func Tools() []Tool { return tools }
+
+// Available lists every tool a client may use: the read tools, and the write
+// tools when the user allows changes.
+func Available(allowWrite bool) []Tool {
+	out := append(append([]Tool{}, tools...), readTools...)
+	if allowWrite {
+		out = append(out, writeTools...)
+	}
+	return out
+}
+
+// IsWriteTool reports whether name is a tool that changes mail.
+func IsWriteTool(name string) bool {
+	for _, t := range writeTools {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
 
 // Call runs a tool. An *ArgError is meant for the model (bad input, unknown
 // message); other errors are failures of MailDaemon.
 func Call(ctx context.Context, e *Env, name string, args json.RawMessage) (any, error) {
-	for _, t := range tools {
+	for _, t := range Available(e.AllowWrite) {
 		if t.Name == name {
 			if len(args) == 0 || string(args) == "null" {
 				args = json.RawMessage("{}")
@@ -316,35 +343,74 @@ func (e *Env) options(f Filter) (store.ListOptions, error) {
 		return o, argErr("importance must be high, normal or low.")
 	}
 	if a := strings.TrimSpace(f.Account); a != "" {
-		for id, acc := range e.accounts {
-			if id == a || strings.EqualFold(acc.Email, a) || strings.EqualFold(acc.Name, a) {
-				o.AccountID = id
-			}
-		}
-		if o.AccountID == "" {
-			return o, argErr("There is no account %q. Use list_folders to see the accounts.", a)
+		if o.AccountID, err = e.accountByName(a); err != nil {
+			return o, err
 		}
 	}
 	if name := strings.TrimSpace(f.Folder); name != "" {
-		var match []store.Mailbox
-		for _, b := range e.boxes {
-			if o.AccountID != "" && b.AccountID != o.AccountID {
-				continue
-			}
-			if b.ID == name || strings.EqualFold(folderName(b), name) || strings.EqualFold(b.Name, name) || strings.EqualFold(b.Role, name) {
-				match = append(match, b)
-			}
+		box, err := e.folderByName(name, o.AccountID)
+		if err != nil {
+			return o, err
 		}
-		switch len(match) {
-		case 0:
-			return o, argErr("There is no folder %q the assistant may use. Use list_folders to see the folders.", name)
-		case 1:
-			o.MailboxID = match[0].ID
-		default:
-			return o, argErr("Several accounts have a folder %q; give the account too.", name)
-		}
+		o.MailboxID = box.ID
 	}
 	return o, nil
+}
+
+// accountByName finds one of the user's accounts by id, email address or name.
+func (e *Env) accountByName(name string) (string, error) {
+	for id, acc := range e.accounts {
+		if id == name || strings.EqualFold(acc.Email, name) || strings.EqualFold(acc.Name, name) {
+			return id, nil
+		}
+	}
+	return "", argErr("There is no account %q. Use list_folders to see the accounts.", name)
+}
+
+// folderByName finds the one folder the assistant may use with this name, id
+// or role, in one account when accountID is given.
+func (e *Env) folderByName(name, accountID string) (store.Mailbox, error) {
+	var match []store.Mailbox
+	for _, b := range e.boxes {
+		if accountID != "" && b.AccountID != accountID {
+			continue
+		}
+		if b.ID == name || strings.EqualFold(folderName(b), name) || strings.EqualFold(b.Name, name) || strings.EqualFold(b.Role, name) {
+			match = append(match, b)
+		}
+	}
+	switch len(match) {
+	case 0:
+		return store.Mailbox{}, argErr("There is no folder %q the assistant may use. Use list_folders to see the folders.", name)
+	case 1:
+		return match[0], nil
+	}
+	return store.Mailbox{}, argErr("Several accounts have a folder %q; give the account too (or the folder's id from list_folders).", name)
+}
+
+// message loads a message the assistant may use. An unknown id, or a message
+// outside the user's AI access setting, is an *ArgError.
+func (e *Env) message(ctx context.Context, id string) (*store.MessageDetail, error) {
+	var d *store.MessageDetail
+	err := e.tx(ctx, func(tx *store.Tx) (err error) {
+		d, err = tx.MessageByID(strings.TrimSpace(id))
+		return err
+	})
+	if isMissing(err) {
+		return nil, argErr("There is no message with id %q.", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !e.Scope.Allows(d.AccountID, d.MailboxID) {
+		return nil, argErr("This message is outside the mail the assistant may use.")
+	}
+	return d, nil
+}
+
+// isMissing reports a lookup of an id that does not exist (or is not a uuid).
+func isMissing(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || err != nil && strings.Contains(err.Error(), "invalid input syntax for type uuid")
 }
 
 // ---- results ----
@@ -584,19 +650,9 @@ var tools = []Tool{
 			if a.MaxChars < 500 || a.MaxChars > maxRead {
 				return nil, argErr("max_chars must be 500 to %d.", maxRead)
 			}
-			var d *store.MessageDetail
-			err := e.tx(ctx, func(tx *store.Tx) (err error) {
-				d, err = tx.MessageByID(strings.TrimSpace(a.ID))
-				return err
-			})
-			if errors.Is(err, store.ErrNotFound) || err != nil && strings.Contains(err.Error(), "invalid input syntax for type uuid") {
-				return nil, argErr("There is no message with id %q.", a.ID)
-			}
+			d, err := e.message(ctx, a.ID)
 			if err != nil {
 				return nil, err
-			}
-			if !e.Scope.Allows(d.AccountID, d.MailboxID) {
-				return nil, argErr("This message is outside the mail the assistant may use.")
 			}
 			text, truncated := cut(d.TextBody, a.MaxChars)
 			addrs := map[string][]string{}

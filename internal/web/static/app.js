@@ -530,7 +530,8 @@ function mcpCard() {
     const st = await api("GET", "/me/mcp");
     const url = h("code", { class: "redirect-url" }, st.url);
     const intro = h("p", { class: "muted" }, "Connect an AI client such as Claude or Home Assistant to search and read your mail. " +
-      "It can only read, within your AI settings above, and cannot change or send anything. Your mail is then processed by that client's AI service.");
+      "It reads within your AI settings above. It can change mail (mark read, tag, move, save drafts) only if you allow that in the AI settings, and it can never delete or send. " +
+      "Your mail is then processed by that client's AI service.");
     if (!st.available) {
       card.replaceChildren(card.firstChild, intro, h("p", null, st.reason));
       return;
@@ -1181,6 +1182,8 @@ const ACTION_LABEL = {
   "mcp.oauth_granted": "Allowed an AI client to read mail",
   "mcp.oauth_revoked": "Revoked an AI client",
   "mcp.grant_revoked": "Disconnected an AI client",
+  "mcp.write_allowed": "Let AI clients (MCP) change mail",
+  "mcp.write_refused": "Stopped AI clients (MCP) from changing mail",
   "push.device_removed": "Removed a phone for notifications",
   "user.sso_linked": "Linked a single sign-on account",
   "auth.mfa_failed": "Failed two-factor check",

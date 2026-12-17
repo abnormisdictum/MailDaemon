@@ -787,16 +787,45 @@ off response buffering for `/api/v1/ai/` (MailDaemon sends
 
 MailDaemon has an [MCP](https://modelcontextprotocol.io) server at `/mcp`.
 Outside AI clients, such as Claude, Claude Code or Home Assistant, can use it
-to search, count and read a user's mail with the same four read-only tools as
-*Ask AI with tools*. They cannot change, delete or send anything. The mail
-is then processed by that client's AI service, not by your own AI server, so
-this is a separate decision from AI:
+to search and read a user's mail, and, if the user allows it, to tidy it up.
+The mail is then processed by that client's AI service, not by your own AI
+server, so this is a separate decision from AI:
 - **Platform:** *System settings → AI clients (MCP) → Allow AI clients (MCP)*.
   On by default; it turns the server off for every organization.
 - **Organization:** *Settings → Let members connect AI clients (MCP)*. Off
   by default.
 - **User:** each user's *Account → AI* choice of accounts and folders
   applies to AI clients too.
+- **Changes:** *Account → AI → Let AI clients (MCP) change my mail*. Off by
+  default. Until the user turns it on, the write tools are not even listed
+  and a call to one is refused.
+
+**Tools.** They are made to keep a model's context small: a client first finds
+*where* words are, then asks only for what is worth reading.
+
+| Tool | What it does |
+| --- | --- |
+| `find_in_messages` | Filtered search (words, sender, recipient, folder, tag, dates, flags). Returns each match's id, date, sender and subject with a few lines around each place the words occur (`context_lines`, default 2; `max_excerpts`, default 3), not the whole message. |
+| `search_messages` | The same filters, returning a page of headers with the start of each message. |
+| `count_messages` | Counts matches, optionally grouped by sender, month, folder, account or tag. |
+| `read_message` | One message's text, by id. |
+| `list_attachments` | A message's attachments: file name, type, size, and whether it can be read as text. |
+| `read_attachment` | The text of one text attachment (`text/*`: txt, csv, md, ics, html …), by `part_id`, in pages. Other types (PDF, Office files, images) are listed but not read. |
+| `list_folders` | Accounts, folders with counts, and tags. |
+| `mark_read` | Marks up to 50 messages read or unread, here and on the mail server. |
+| `tag_messages` | Adds and removes tags. |
+| `move_messages` | Moves messages to another folder of the same account, here and on the server. |
+| `draft_reply` | Saves a reply as a draft: recipients (or everyone, with `reply_all`), `Re:` subject, threading headers and the original quoted. |
+| `draft_message` | Saves a new message as a draft. |
+
+The last five need the *Changes* setting. They use the same actions as the
+web app, so they follow the same rules (for example, nothing moves between
+accounts, and a message outside the user's AI scope cannot be changed). Each
+call says how many messages changed and why any did not. **Nothing can be
+deleted or sent.** A draft goes to the account's Drafts folder on the mail
+server when it has one, and otherwise to a *Drafts from MailDaemon* folder;
+the user looks at it and sends it. Turning the setting on or off is recorded
+in the activity log.
 
 **Connecting a client.** *Account → AI clients (MCP)* shows the server
 address, such as `https://mail.example.com/mcp`.
@@ -839,8 +868,8 @@ used and from where, and disconnects them.
   disconnecting the client takes effect at once.
 - **Cross-origin requests:** `/mcp` and the OAuth endpoints accept them,
   since they use bearer tokens and never cookies.
-- **Activity log:** creating tokens and allowing or revoking clients are
-  recorded.
+- **Activity log:** creating tokens, allowing or revoking clients, and
+  allowing or stopping changes are recorded.
 
 Behind a reverse proxy, set *System settings → General → Public address*, so that the OAuth
 metadata gives clients the right addresses, and pass `/mcp`, `/oauth/` and

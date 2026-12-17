@@ -105,7 +105,7 @@ func TestMCP(t *testing.T) {
 	}
 	_, out, _ = mcpCall(t, base, tok, rpc(2, "tools/list", nil))
 	tools := out["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 4 || tools[0].(map[string]any)["annotations"].(map[string]any)["readOnlyHint"] != true {
+	if len(tools) != 7 || tools[0].(map[string]any)["annotations"].(map[string]any)["readOnlyHint"] != true {
 		t.Fatalf("tools: %v", tools)
 	}
 	if _, out, _ = mcpCall(t, base, tok, rpc(3, "resources/list", nil)); out["error"].(map[string]any)["code"] != float64(-32601) {
