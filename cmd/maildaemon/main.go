@@ -19,6 +19,7 @@ import (
 	_ "time/tzdata" // time zones for users, even in a minimal container
 
 	"github.com/abnormisdictum/maildaemon/internal/actions"
+	"github.com/abnormisdictum/maildaemon/internal/activity"
 	"github.com/abnormisdictum/maildaemon/internal/api"
 	"github.com/abnormisdictum/maildaemon/internal/config"
 	"github.com/abnormisdictum/maildaemon/internal/embedder"
@@ -102,14 +103,20 @@ func serve() int {
 	}
 
 	set := &settings.Service{Sealer: sealer}
+	board := activity.New()
 	emb := embedder.New(log, st, set, vectors)
+	emb.Activity = board
 	go emb.Run(ctx)
 	tag := tagger.New(log, st, set)
+	tag.Activity = board
 	go tag.Run(ctx)
 	worker := mailsync.New(log, st, set)
+	worker.Activity = board
 	engine := &rules.Engine{Store: st, Log: log, Kick: worker.Kick}
 	apiServer := api.New(log, st, set, worker, emb, tag, version, web.Handler())
+	apiServer.SetActivity(board)
 	notifier := apiServer.Notifier()
+	notifier.Activity = board
 	worker.OnStored = func(ctx context.Context, a store.MailAccount, ids []string) {
 		// Rules first, so phones hear only about mail still in the inbox.
 		engine.Process(ctx, actions.Actor{TenantID: a.TenantID, UserID: a.UserID}, ids)

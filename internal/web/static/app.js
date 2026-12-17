@@ -6,6 +6,7 @@ import {
 import { mailView } from "./mail/index.js";
 import { aiSettingsCard } from "./mail/ai.js";
 import { icon, iconButton, popover } from "./ui.js";
+import { activityChip, stopActivity } from "./activity.js";
 import { securityCard, mfaLoginStep, passkeySignIn } from "./security.js";
 
 // me is the effective user: for a platform administrator working in an
@@ -63,6 +64,7 @@ function onAuthError(err) {
   if (!state.started) return;
   if (err.code === "unauthenticated") {
     state.me = null;
+    stopActivity();
     toast("Your session has ended. Sign in again.", "bad");
   } else if (err.code === "mfa_setup_required") {
     state.mfaRequired = true;
@@ -213,11 +215,15 @@ function topbar(routes, active) {
       contextSwitcher(),
       h("nav", { class: "nav", "aria-label": "Main" }, routes.map(link)),
       h("div", { class: "topbar-actions" },
+        isAdmin() ? activityChip() : null,
         h("button", { type: "button", class: "ghost user-btn", "aria-haspopup": "dialog",
           title: `${state.me.name}: account, settings and sign out`, "aria-label": `${state.me.name}: account menu`,
           onclick: (e) => userMenu(e.currentTarget) },
         icon("account-circle", { size: 26 }), h("span", { class: "user-name" }, state.me.name), icon("chevron-down", { size: 16 })))));
 }
+
+// Admins of an organization and platform admins have the activity box.
+const isAdmin = () => state.platform || state.me.role === "tenant_admin";
 
 const roleWord = (role) => (role === "tenant_admin" ? "administrator" : "member");
 
@@ -236,6 +242,7 @@ function contextSwitcher() {
 
 async function switchContext(tenantID, path) {
   await api("POST", "/me/context", { tenant_id: tenantID });
+  stopActivity(); // it shows the organization the user works in
   await loadSession();
   const m = state.memberships.find((x) => x.tenant_id === tenantID);
   toast(m ? `Working in ${m.tenant_name}.` : "Working in system administration.");
@@ -244,6 +251,7 @@ async function switchContext(tenantID, path) {
 
 async function signOut() {
   try { await api("POST", "/auth/logout"); } catch { /* signed out locally either way */ }
+  stopActivity();
   state.me = null;
   // The sign-in page may offer more now, such as single sign-on.
   try { state.boot = await api("GET", "/bootstrap"); } catch { /* keep the old one */ }

@@ -5,10 +5,12 @@ package embedder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/activity"
 	"github.com/abnormisdictum/maildaemon/internal/ai"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -42,6 +44,9 @@ type Embedder struct {
 	settings *settings.Service
 	vectors  bool // pgvector is installed
 
+	// Activity, if set, shows the indexing to admins.
+	Activity *activity.Board
+
 	mu      sync.Mutex
 	lastErr string
 	indexed map[int]bool // dimension counts with an index
@@ -67,6 +72,14 @@ func (e *Embedder) setErr(s string) {
 	e.mu.Lock()
 	e.lastErr = s
 	e.mu.Unlock()
+	if s != "" {
+		e.show(activity.Failed, "", s)
+	}
+}
+
+// show reports the indexing on the activity board (for the whole system).
+func (e *Embedder) show(status, detail, errText string) {
+	e.Activity.Set(activity.Item{ID: "embedder", Name: "Search index", Detail: detail, Status: status, Error: errText})
 }
 
 // Kick asks for an immediate indexing round.
@@ -132,6 +145,7 @@ func (e *Embedder) round(ctx context.Context) time.Duration {
 	}
 	if !e.Ready(c) {
 		e.setErr("")
+		e.show(activity.Idle, "Not set up", "")
 		return time.Minute
 	}
 	if !e.indexed[c.Dims] {
@@ -151,8 +165,10 @@ func (e *Embedder) round(ctx context.Context) time.Duration {
 	}
 	if len(jobs) == 0 {
 		e.setErr("")
+		e.show(activity.Idle, "Up to date", "")
 		return 30 * time.Second
 	}
+	e.show(activity.Running, fmt.Sprintf("Embedding %d messages", len(jobs)), "")
 	texts := make([]string, len(jobs))
 	for i, j := range jobs {
 		texts[i] = j.Text

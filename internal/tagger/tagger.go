@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/abnormisdictum/maildaemon/internal/actions"
+	"github.com/abnormisdictum/maildaemon/internal/activity"
 	"github.com/abnormisdictum/maildaemon/internal/ai"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
 	"github.com/abnormisdictum/maildaemon/internal/store"
@@ -31,6 +32,9 @@ type Tagger struct {
 	store    *store.Store
 	settings *settings.Service
 	kick     chan struct{}
+
+	// Activity, if set, shows the tagging to admins.
+	Activity *activity.Board
 }
 
 // New creates a tagger.
@@ -86,17 +90,21 @@ func (t *Tagger) Round(ctx context.Context) {
 	if client.BaseURL == "" || model == "" {
 		return
 	}
-	for _, u := range users {
+	for i, u := range users {
 		if ctx.Err() != nil {
 			return
 		}
 		if ok, err := t.allowed(ctx, u.TenantID); err != nil || !ok {
 			continue
 		}
+		t.Activity.Set(activity.Item{ID: "tagger", Name: "Auto-tagging", Detail: fmt.Sprintf("User %d of %d", i+1, len(users)),
+			Status: activity.Running, Pct: activity.Percent(i, len(users))})
 		if err := t.tagUser(ctx, client, model, actions.Actor{TenantID: u.TenantID, UserID: u.UserID}); err != nil {
 			t.log.Info("auto-tagging paused for a user", "user", u.UserID, "err", err)
+			t.Activity.Fail(u.TenantID, "Auto-tagging", err.Error())
 		}
 	}
+	t.Activity.Set(activity.Item{ID: "tagger", Name: "Auto-tagging", Detail: "Waiting for new mail", Status: activity.Idle})
 }
 
 // allowed: AI on for the organization, and tagging allowed by the platform

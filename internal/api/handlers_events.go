@@ -25,24 +25,7 @@ const (
 // everything when they connect.
 func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) error {
 	p := current(r)
-	rc := http.NewResponseController(w)
-	write := func(text string) error {
-		if err := rc.SetWriteDeadline(time.Now().Add(eventWriteWait)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			return err
-		}
-		if _, err := io.WriteString(w, text); err != nil {
-			return err
-		}
-		return rc.Flush()
-	}
-	// The stream outlives the server's read and write limits.
-	_ = rc.SetReadDeadline(time.Time{})
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-store")
-	h.Set("X-Accel-Buffering", "no") // nginx: do not hold events back
-	w.WriteHeader(http.StatusOK)
-
+	write := openStream(w)
 	sub := s.hub.Subscribe(p.User.ID)
 	defer sub.Close()
 	if err := write("retry: 5000\nevent: hello\ndata: {}\n\n"); err != nil {
@@ -72,6 +55,27 @@ func (s *Server) eventStream(w http.ResponseWriter, r *http.Request) error {
 				return nil
 			}
 		}
+	}
+}
+
+// openStream starts a Server-Sent Events response and returns the function
+// that writes to it. The stream outlives the server's read and write limits.
+func openStream(w http.ResponseWriter) func(text string) error {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Accel-Buffering", "no") // nginx: do not hold events back
+	w.WriteHeader(http.StatusOK)
+	return func(text string) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(eventWriteWait)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if _, err := io.WriteString(w, text); err != nil {
+			return err
+		}
+		return rc.Flush()
 	}
 }
 

@@ -289,6 +289,7 @@ func (w *Worker) watchFolder(ctx context.Context, a store.MailAccount, folder st
 		}
 		ws.set(folder, "reconnecting: "+err.Error())
 		w.log.Info("instant delivery connection lost", "account", a.ID, "folder", folder, "err", err, "retry_in", backoff.String())
+		w.Activity.Fail(a.TenantID, "Instant delivery, "+a.Email, err.Error())
 		if time.Since(started) > time.Minute {
 			backoff = 5 * time.Second
 		}

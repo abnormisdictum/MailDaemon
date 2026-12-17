@@ -1012,3 +1012,56 @@ input.switch:checked::after { left: 16px; }
 .swatch:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--text), var(--focus); }
 .swatch .icon { visibility: hidden; }
 .swatch[aria-pressed="true"] .icon { visibility: visible; }
+
+/* ---- background activity (admins): chip in the top bar, floating box ---- */
+
+.activity-chip { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 40px; padding: 0 0.7rem; border-radius: 20px; font-weight: 600; }
+.activity-chip.on { background: var(--text); color: var(--surface); }
+.activity-badge { min-width: 1.3rem; padding: 0 0.35rem; border-radius: 10px; text-align: center; font-size: 0.75rem; line-height: 1.3rem;
+  background: var(--accent-fill); color: var(--on-accent); }
+.activity-badge.bad { background: var(--danger); color: #fff; }
+.activity-badge.quiet { background: var(--surface-2); color: var(--muted); }
+
+.activity-panel {
+  position: fixed; z-index: 40; top: 64px; right: 16px; width: min(420px, calc(100vw - 16px)); max-height: calc(100vh - 80px);
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
+}
+.activity-head { display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.9rem 1rem 0.5rem; }
+.activity-head > div { flex: 1; min-width: 0; }
+.activity-head h2 { margin: 0; font-size: 1.05rem; }
+.activity-live { display: flex; align-items: center; gap: 0.4rem; margin: 0.15rem 0 0; font-size: 0.8rem; color: var(--muted); }
+.activity-live .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }
+.activity-live.off .dot { background: var(--warning); }
+.activity-head .icon-btn { min-width: 44px; min-height: 44px; }
+.activity-filters { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0 1rem 0.7rem; }
+.activity-filters .chip { min-height: 40px; padding: 0 0.9rem; border-radius: 20px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-weight: 600; font-size: 0.85rem; }
+.activity-filters .chip.on { background: var(--text); color: var(--surface); border-color: var(--text); }
+.activity-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 1rem; }
+.activity-row { padding: 0.7rem 0; border-top: 1px solid var(--border); }
+.activity-main { display: flex; align-items: flex-start; gap: 0.5rem; }
+.activity-main > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.activity-detail { font-size: 0.85rem; color: var(--muted); }
+.activity-status { flex: none; padding: 0.15rem 0.6rem; border-radius: 12px; font-size: 0.75rem; font-weight: 700; background: var(--surface-2); color: var(--muted); }
+.activity-status.running { background: var(--accent-soft); color: var(--accent); }
+.activity-status.error { background: var(--danger-soft); color: var(--danger); }
+.activity-progress { display: flex; align-items: center; gap: 0.6rem; margin-top: 0.5rem; font-size: 0.75rem; font-weight: 600; }
+.activity-progress .track { flex: 1; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.activity-progress .fill { height: 100%; border-radius: 4px; background: var(--accent-fill); transition: width 0.4s linear; }
+.activity-progress .fill.error { background: var(--danger); }
+.activity-progress span { width: 2.4rem; text-align: right; }
+.activity-error { margin: 0.5rem 0 0; padding: 0.5rem 0.7rem; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 0.85rem; }
+.activity-errors { padding: 0.7rem 1rem 0.9rem; border-top: 1px solid var(--border); max-height: 30%; overflow-y: auto; }
+.activity-errors h3 { margin: 0 0 0.3rem; font-size: 0.75rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.activity-errors p { margin: 0.2rem 0; font-size: 0.85rem; }
+.activity-errors time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.activity-errors strong { color: var(--danger); }
+.activity-empty { margin: 0.6rem 0; color: var(--muted); font-size: 0.85rem; }
+@media (prefers-reduced-motion: reduce) { .activity-progress .fill { transition: none; } }
+
+@media (max-width: 760px) {
+  /* A phone: the box spans the screen below the top bar; only the icon and the badge stay in the bar. */
+  .activity-label { display: none; }
+  .activity-chip { padding: 0 0.5rem; }
+  .activity-panel { top: calc(52px + env(safe-area-inset-top)); left: 8px; right: 8px; width: auto; bottom: 8px; max-height: none; }
+}

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/activity"
 	"github.com/abnormisdictum/maildaemon/internal/netpolicy"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
@@ -50,6 +51,8 @@ type Notifier struct {
 	Log      *slog.Logger
 	// AllowLoopback lets tests use gateways on 127.0.0.1.
 	AllowLoopback bool
+	// Activity, if set, gets the failures, for admins to see.
+	Activity *activity.Board
 
 	sem   chan struct{}
 	mu    sync.Mutex
@@ -197,6 +200,7 @@ func (n *Notifier) NewMail(tenantID, userID string, ids []string) {
 		defer cancel()
 		if err := n.newMail(ctx, tenantID, userID, ids); err != nil {
 			n.Log.Warn("push notification failed", "user", userID, "err", err)
+			n.Activity.Fail(tenantID, "Phone notifications", err.Error())
 		}
 	}()
 }

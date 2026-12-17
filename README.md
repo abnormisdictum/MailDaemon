@@ -950,3 +950,22 @@ Content Security Policy (`'self'` only) stays as it is. To add one, see
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE). Third-party components and their licenses are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Background activity (admins)
+
+Organization admins and platform admins get an **Activity** chip in the top bar.
+It opens a floating box (full width on a phone) with what the server does in
+the background, and the latest errors: mail syncs with the folder they are at
+and how far they are, search indexing, auto-tagging, and failures of instant
+delivery and phone notifications. The badge shows how many things run, and
+turns red when something failed.
+
+It is live without polling: the page holds one Server-Sent Events stream
+(`GET /api/v1/admin/activity/stream`) and the server sends a snapshot when
+something changes, at most twice a second, and nothing while nothing changes.
+Everything reports to an in-memory board (`internal/activity`), so a restart
+clears it, and with several server processes an admin sees the one they are
+connected to. A platform admin working in system administration sees all
+organizations; everyone else sees only their own organization's accounts and
+errors. Members never get the chip or the stream (403). Error texts are the
+ones already shown on the account; secrets never reach the board.

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/abnormisdictum/maildaemon/internal/activity"
 	"github.com/abnormisdictum/maildaemon/internal/mailclient"
 	"github.com/abnormisdictum/maildaemon/internal/mailparse"
 	"github.com/abnormisdictum/maildaemon/internal/oauth"
@@ -44,6 +45,9 @@ type Worker struct {
 	watchers map[string]*watcher // account id -> its open IDLE connections (idle.go)
 	again    sync.Map            // account id -> struct{}: changed while a sync ran
 	flagsAt  sync.Map            // mailbox id -> time of its last full flag refresh (servers without CONDSTORE)
+
+	// Activity, if set, shows what the worker does to admins.
+	Activity *activity.Board
 
 	// MicrosoftAuthority overrides the Microsoft login URL (tests only).
 	MicrosoftAuthority string
@@ -135,6 +139,7 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
 	start := time.Now()
+	w.show(a, activity.Running, "", nil, "")
 	stats, err := w.sync(ctx, a)
 	status := ""
 	if err != nil {
@@ -159,6 +164,11 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 			w.log.Warn("cannot record sync result", "account", a.ID, "err", err)
 		}
 	}
+	if err != nil && ctx.Err() == nil {
+		w.show(a, activity.Failed, "", nil, err.Error())
+	} else {
+		w.Activity.Remove("sync:" + a.ID)
+	}
 	w.announce(ctx, a, stats.ids[stats.announced:], start)
 	if stats.stored > 0 && w.OnNewMail != nil {
 		w.OnNewMail()
@@ -173,6 +183,16 @@ func (w *Worker) syncAccount(ctx context.Context, a store.MailAccount) {
 	}
 	w.log.Info("mail sync finished", "account", a.ID, "protocol", a.InProtocol, "new", stats.stored,
 		"skipped", stats.skipped, "seconds", int(time.Since(start).Seconds()), "error", status)
+}
+
+// show reports the account's sync on the activity board: running (with the
+// folder it is at and how far it is) or failed.
+func (w *Worker) show(a store.MailAccount, status, step string, pct *int, errText string) {
+	detail := a.Email
+	if step != "" {
+		detail += ", " + step
+	}
+	w.Activity.Set(activity.Item{ID: "sync:" + a.ID, Name: "Mail sync", Detail: detail, Status: status, Pct: pct, Error: errText, Tenant: a.TenantID})
 }
 
 // followUp makes sure the account runs again when its next queued change is
@@ -515,13 +535,14 @@ func (w *Worker) syncIMAP(ctx context.Context, a store.MailAccount, d mailclient
 	}
 	sort.SliceStable(boxes, func(i, j int) bool { return syncRank(boxes[i]) < syncRank(boxes[j]) })
 	var problems []string
-	for _, b := range boxes {
+	for i, b := range boxes {
 		if ctx.Err() != nil {
 			return st, ctx.Err()
 		}
 		if skipMailbox(b.Attributes) {
 			continue
 		}
+		w.show(a, activity.Running, mailclient.DecodeMailboxName(b.Name), activity.Percent(i, len(boxes)), "")
 		mb := store.Mailbox{AccountID: a.ID, RemoteName: b.Name, Name: mailclient.DecodeMailboxName(b.Name),
 			Delimiter: b.Delimiter, Attributes: b.Attributes, Role: mailboxRole(b.Name, b.Attributes)}
 		if mb.Attributes == nil {

@@ -249,6 +249,10 @@ type principal struct {
 // whichever organization they are working in.
 func (p *principal) platformAdmin() bool { return p.Real.Role == store.RolePlatformAdmin }
 
+// isAdmin reports an administrator of the organization the user works in, or
+// of the whole system.
+func (p *principal) isAdmin() bool { return p.platformAdmin() || p.User.Role == store.RoleTenantAdmin }
+
 // scope is the database scope of the organization the user works in.
 func (p *principal) scope() store.Scope {
 	if p.User.Role == store.RolePlatformAdmin {
@@ -348,6 +352,7 @@ const (
 	mfaSetup        // also allowed while two-factor setup is required
 	tenantAdmin
 	platformAdmin
+	eitherAdmin // an organization admin, or a platform admin
 )
 
 // authed wraps a handler that requires a signed-in user with the given access.
@@ -375,6 +380,9 @@ func (s *Server) authed(level int, h func(http.ResponseWriter, *http.Request) er
 			return
 		}
 		switch {
+		case level == eitherAdmin && !p.isAdmin():
+			writeProblem(w, forbidden("Your role does not allow this."))
+			return
 		case level == tenantAdmin && p.User.Role != store.RoleTenantAdmin,
 			level == platformAdmin && !p.platformAdmin():
 			writeProblem(w, forbidden("Your role does not allow this."))
