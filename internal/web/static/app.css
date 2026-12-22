@@ -1065,3 +1065,28 @@ input.switch:checked::after { left: 16px; }
   .activity-chip { padding: 0 0.5rem; }
   .activity-panel { top: calc(52px + env(safe-area-inset-top)); left: 8px; right: 8px; width: auto; bottom: 8px; max-height: none; }
 }
+
+/* ---- spam ---- */
+
+.banner.bad { background: var(--danger-soft); color: var(--danger); display: flex; align-items: center; gap: 0.75rem; }
+.banner.bad > .icon, .banner.bad > button { flex: none; }
+.spam-box .grid-2 { gap: 0.8rem 1rem; }
+.row-spam { flex: none; align-self: center; border: 0; background: transparent; padding: 0.4rem; margin-right: 0.35rem; min-height: 36px; min-width: 36px;
+  color: var(--muted); border-radius: 6px; }
+.row-spam:hover, .row-spam:focus-visible { background: var(--danger-soft); color: var(--danger); }
+.row-spam.undo:hover, .row-spam.undo:focus-visible { background: var(--success-soft); color: var(--success); }
+.rule-section { margin-bottom: 1.25rem; }
+.rule-section-head { display: flex; align-items: center; gap: 0.5rem; padding-bottom: 0.4rem; border-bottom: 2px solid var(--border); margin-bottom: 0.5rem; }
+.rule-section-head h3 { margin: 0; font-size: 1.05rem; }
+.rule-section-head .grow, .banner .grow { flex: 1; min-width: 0; }
+.rule-none { margin: 0.5rem 0; }
+.spam-box { background: var(--surface-2); border-radius: var(--radius); padding: 0.8rem 1rem; margin-bottom: 0.75rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.spam-on, .spam-check { display: flex; align-items: flex-start; gap: 0.6rem; font-weight: 400; margin: 0; cursor: pointer; }
+.spam-on { align-items: center; }
+.spam-check .block { display: block; }
+.spam-check input { margin-top: 0.2rem; flex: none; width: auto; min-height: 0; }
+.spam-field { display: flex; flex-direction: column; gap: 0.3rem; font-weight: 400; margin: 0; }
+.spam-slider { display: flex; align-items: center; gap: 0.5rem; }
+.spam-slider input { flex: 1; min-width: 0; padding: 0; accent-color: var(--accent); }
+.spam-learned { display: flex; align-items: center; gap: 0.4rem; margin: 0; color: var(--muted); }
+.spam-learned span { flex: 1; }

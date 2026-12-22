@@ -292,6 +292,9 @@ func (s *Server) checkProposal(kind string, rule *rules.Rule, pol aiPermissions,
 		if a.Type == "delete" && !pol.Delete {
 			return "Your administrator does not allow the assistant to delete mail."
 		}
+		if a.Type == "spam" || a.Type == "not_spam" {
+			return "The assistant cannot decide what is spam. You can do that under Rules."
+		}
 		if a.Type != "delete" && !pol.Actions {
 			return "Your administrator does not allow the assistant to change mail."
 		}

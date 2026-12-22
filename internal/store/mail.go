@@ -301,11 +301,11 @@ func (t *Tx) MessageTexts(ids []string) (map[string]string, error) {
 
 // ListMailboxes lists a user's mailboxes with message counts.
 func (t *Tx) ListMailboxes(userID string) ([]Mailbox, error) {
-	rows, err := t.query(`SELECT m.id, m.account_id, m.name, m.delimiter, m.attributes, m.role, m.local,
-		(SELECT count(*) FROM messages x WHERE x.mailbox_id = m.id),
-		(SELECT count(*) FROM messages x WHERE x.mailbox_id = m.id AND NOT x.seen)
-		FROM mailboxes m WHERE m.user_id = $1
-		ORDER BY m.account_id, m.role <> 'inbox', lower(m.name)`, userID)
+	rows, err := t.query(`SELECT b.id, b.account_id, b.name, b.delimiter, b.attributes, CASE WHEN `+isJunkFolder+` THEN 'junk' ELSE b.role END, b.local,
+		(SELECT count(*) FROM messages x WHERE x.mailbox_id = b.id),
+		(SELECT count(*) FROM messages x WHERE x.mailbox_id = b.id AND NOT x.seen)
+		FROM mailboxes b WHERE b.user_id = $1
+		ORDER BY b.account_id, b.role <> 'inbox', lower(b.name)`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -353,10 +353,11 @@ func (t *Tx) ClearUIDs(mailboxID string) error {
 	return err
 }
 
-// KnownUIDLs returns the POP3 unique ids already stored or deleted in a mailbox.
-func (t *Tx) KnownUIDLs(mailboxID string) (map[string]bool, error) {
-	rows, err := t.query(`SELECT pop3_uidl FROM messages WHERE mailbox_id = $1 AND pop3_uidl IS NOT NULL
-		UNION SELECT pop3_uidl FROM message_tombstones WHERE mailbox_id = $1 AND pop3_uidl IS NOT NULL`, mailboxID)
+// KnownUIDLs returns the POP3 unique ids already stored or deleted in an
+// account (spam is stored in a folder of its own).
+func (t *Tx) KnownUIDLs(accountID string) (map[string]bool, error) {
+	rows, err := t.query(`SELECT pop3_uidl FROM messages WHERE account_id = $1 AND pop3_uidl IS NOT NULL
+		UNION SELECT pop3_uidl FROM message_tombstones WHERE account_id = $1 AND pop3_uidl IS NOT NULL`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -527,6 +528,7 @@ type MessageSummary struct {
 	Starred        bool      `json:"starred"`
 	Importance     int       `json:"importance"` // 1 high, 0 normal, -1 low
 	Tags           []string  `json:"tags"`
+	Spam           bool      `json:"spam"`
 	// The threading headers, filled in by ListMessages so clients can group a
 	// conversation (a message detail carries its own copies).
 	MessageID  string `json:"message_id,omitempty"`
@@ -535,7 +537,7 @@ type MessageSummary struct {
 }
 
 const summaryCols = `id, account_id, mailbox_id, subject, from_name, from_address, sort_date, snippet, has_attachments, seen, size,
-	starred, importance, tags`
+	starred, importance, tags, spam`
 
 // ListOptions selects, filters and sorts messages.
 type ListOptions struct {
@@ -733,7 +735,7 @@ func (t *Tx) ListMessages(userID string, o ListOptions) ([]MessageSummary, strin
 	for rows.Next() {
 		var m MessageSummary
 		if err := rows.Scan(&m.ID, &m.AccountID, &m.MailboxID, &m.Subject, &m.FromName, &m.FromAddress,
-			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &m.Starred, &m.Importance, pq.Array(&m.Tags), &m.MessageID, &m.InReplyTo, &m.References, &last); err != nil {
+			&m.SortDate, &m.Snippet, &m.HasAttachments, &m.Seen, &m.Size, &m.Starred, &m.Importance, pq.Array(&m.Tags), &m.Spam, &m.MessageID, &m.InReplyTo, &m.References, &last); err != nil {
 			return nil, "", err
 		}
 		list = append(list, m)
@@ -788,6 +790,9 @@ type MessageDetail struct {
 	Flags        []string     `json:"flags"`
 	TextBody     string       `json:"text_body"`
 	ParseErrors  []string     `json:"parse_errors"`
+	SpamBy       string       `json:"spam_by"`    // who decided that it is spam or not: filter, rule, user or ""
+	SpamScore    *int         `json:"spam_score"` // 0 to 100, if the filter looked at it
+	SpamReasons  []string     `json:"spam_reasons"`
 	Addresses    []AddressRow `json:"addresses"`
 	Headers      []HeaderRow  `json:"headers"`
 	Parts        []PartRow    `json:"parts"`
@@ -828,10 +833,10 @@ type PartRow struct {
 func (t *Tx) MessageByID(id string) (*MessageDetail, error) {
 	var d MessageDetail
 	err := t.queryRow(`SELECT `+summaryCols+`, message_id, in_reply_to, refs, date, internal_date, received_at,
-		flags, text_body, parse_errors FROM messages WHERE id = $1`, id).Scan(
+		flags, text_body, parse_errors, spam_by, spam_score, spam_reasons FROM messages WHERE id = $1`, id).Scan(
 		&d.ID, &d.AccountID, &d.MailboxID, &d.Subject, &d.FromName, &d.FromAddress, &d.SortDate, &d.Snippet,
-		&d.HasAttachments, &d.Seen, &d.Size, &d.Starred, &d.Importance, pq.Array(&d.Tags), &d.MessageID, &d.InReplyTo, &d.References, &d.Date, &d.InternalDate,
-		&d.ReceivedAt, pq.Array(&d.Flags), &d.TextBody, pq.Array(&d.ParseErrors))
+		&d.HasAttachments, &d.Seen, &d.Size, &d.Starred, &d.Importance, pq.Array(&d.Tags), &d.Spam, &d.MessageID, &d.InReplyTo, &d.References, &d.Date, &d.InternalDate,
+		&d.ReceivedAt, pq.Array(&d.Flags), &d.TextBody, pq.Array(&d.ParseErrors), &d.SpamBy, &d.SpamScore, pq.Array(&d.SpamReasons))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -945,7 +950,7 @@ func (t *Tx) MessageRef(id string) (*MessageRef, error) {
 // DeleteMessage removes a message and records a tombstone so that it is not
 // downloaded again while it remains on the server.
 func (t *Tx) DeleteMessage(r *MessageRef, tenantID, userID string) error {
-	if !r.Local {
+	if !r.Local || r.POP3UIDL != nil {
 		if _, err := t.exec(`INSERT INTO message_tombstones (account_id, mailbox_id, tenant_id, user_id, remote_uid, pop3_uidl, sha256)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)`, r.AccountID, r.MailboxID, tenantID, userID, r.RemoteUID, r.POP3UIDL, r.SHA256); err != nil {
 			return err

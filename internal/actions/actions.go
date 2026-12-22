@@ -35,6 +35,8 @@ var Types = map[string]string{
 	"untag":      "remove tags",
 	"move":       "move to a folder of the same account",
 	"delete":     "delete; from_server also deletes it on the mail server",
+	"spam":       "mark as spam: it goes where the user's spam settings say",
+	"not_spam":   "mark as not spam: back to the inbox if it is in the Junk folder",
 }
 
 // Error is a change that cannot be made; its message is for the user.
@@ -47,8 +49,21 @@ func (e *Error) Error() string { return e.Msg }
 
 func fail(field, format string, a ...any) error { return &Error{field, fmt.Sprintf(format, a...)} }
 
-// Actor is whose mail is changed.
-type Actor struct{ TenantID, UserID string }
+// Actor is whose mail is changed. ByHand is set when the person made the
+// decision about this very message: only then does it teach their spam
+// filter. Rules, the filter itself and AI must not teach it.
+type Actor struct {
+	TenantID, UserID string
+	ByHand           bool
+}
+
+// by is the actor's name in the record of who decided about spam.
+func (a Actor) by() string {
+	if a.ByHand {
+		return "user"
+	}
+	return "rule"
+}
 
 const (
 	maxTags   = 20
@@ -102,7 +117,7 @@ func (a *Action) Validate() error {
 		if a.MailboxID == "" {
 			return fail("mailbox_id", "Choose a folder to move to.")
 		}
-	case "delete":
+	case "delete", "spam", "not_spam":
 	default:
 		return fail("type", "Unknown action %q.", a.Type)
 	}
@@ -125,6 +140,10 @@ func (a Action) Describe(folderName func(id string) string) string {
 			return "delete from MailDaemon and the mail server"
 		}
 		return "delete from MailDaemon only"
+	case "spam":
+		return "mark as spam"
+	case "not_spam":
+		return "never treat as spam"
 	}
 	return Types[a.Type]
 }
@@ -146,9 +165,13 @@ func Apply(tx *store.Tx, who Actor, id string, a Action) (queued bool, err error
 	case "untag":
 		return false, tx.RemoveTags(id, a.Tags)
 	case "move":
-		return true, move(tx, who, id, a.MailboxID)
+		return true, moveByUser(tx, who, id, a.MailboxID)
 	case "delete":
 		return remove(tx, who, id, a.FromServer)
+	case "spam":
+		return MarkSpam(tx, who, id, who.by())
+	case "not_spam":
+		return markNotSpam(tx, who, id)
 	}
 	return false, fail("type", "Unknown action %q.", a.Type)
 }
@@ -208,7 +231,7 @@ func remove(tx *store.Tx, who Actor, id string, fromServer bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if fromServer && ref.Local {
+	if fromServer && ref.Local && ref.POP3UIDL == nil {
 		return false, fail("from", "This message exists only in MailDaemon.")
 	}
 	if err := tx.DeleteMessage(ref, who.TenantID, who.UserID); err != nil {

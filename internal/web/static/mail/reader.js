@@ -213,11 +213,23 @@ export function reader(ctx) {
       }));
   }
 
+  // spamBanner says why a message counts as spam, and takes it back.
+  function spamBanner(m, target) {
+    if (!m.spam) return null;
+    const why = m.spam_by === "user" ? "You marked it as spam."
+      : m.spam_reasons?.length ? `Because ${m.spam_reasons.join("; ")}.` : "A spam rule matched it.";
+    const score = m.spam_by === "filter" ? ` Spam score: ${m.spam_score} of 100.` : "";
+    return h("div", { class: "banner bad", role: "region", "aria-label": "Spam" }, icon("alert-octagon-outline", { size: 24 }),
+      h("div", { class: "grow" }, h("strong", null, "This message is marked as spam."), h("p", null, why + score)),
+      h("button", { type: "button", class: "small", onclick: () => ctx.actions.markSpam(target) }, "Not spam"));
+  }
+
   function draw(m) {
     const a = ctx.actions;
     const account = ctx.account(m.account_id);
     const folder = ctx.mailbox(m.mailbox_id);
     const target = a.one(m);
+    const spam = a.spamAction(target);
     const line = (label, value) => (value ? h("div", { class: "hdr-line" }, h("span", { class: "muted" }, label), h("span", null, value)) : null);
     const rootHeaders = (m.headers || []).filter((x) => x.part_path === "");
     const report = (e) => toast(e.message, "bad");
@@ -237,6 +249,7 @@ export function reader(ctx) {
       iconButton("email-mark-as-unread", "Mark as unread", () => a.act(target, { type: "unseen" }).then(() => toast(
         account?.in_protocol === "imap" && !folder?.local ? "Marked as unread, here and on the server." : "Marked as unread.")).catch(report), { cls: "ghost wide-only" }),
       a.canMove(target) ? iconButton("folder-move-outline", "Move to folder", (e) => menu(e.currentTarget, a.moveItems(target)), { cls: "ghost wide-only" }) : null,
+      iconButton(spam.icon, spam.label, () => a.markSpam(target), { cls: "ghost" }),
       iconButton("delete-outline", "Delete", (e) => a.confirmDelete(e.currentTarget, target), { cls: "ghost danger" }),
       h("span", { class: "tool-sep", "aria-hidden": "true" }),
       summarizeBtn,
@@ -255,6 +268,7 @@ export function reader(ctx) {
         { label: `Make a rule for mail from ${m.from_address || "this sender"}`, icon: "lightning-bolt-outline", disabled: !m.from_address,
           action: () => ctx.rules({ seed: { name: `Mail from ${m.from_name || m.from_address}`, account_id: m.account_id,
             conditions: [{ field: "from", op: "contains", value: m.from_address }] } }) },
+        ...a.senderItems(m),
         { label: "Download original (.eml)", icon: "download", action: () => { location.href = `/api/v1/mail/messages/${m.id}/raw`; } },
       ].filter(Boolean), { align: "end" }), { cls: "ghost" }));
 
@@ -272,6 +286,7 @@ export function reader(ctx) {
       m.parse_errors?.length ? h("details", { class: "banner" },
         h("summary", null, `This message is malformed in ${m.parse_errors.length} place(s). Nothing was lost: the original is stored and can be downloaded.`),
         h("ul", null, m.parse_errors.map((e) => h("li", null, e)))) : null,
+      spamBanner(m, target),
       h("div", { class: "ai-summary", hidden: true }),
       bodyView(m),
       attachmentList(m),

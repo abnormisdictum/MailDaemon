@@ -740,7 +740,7 @@ func (w *Worker) syncPOP3(ctx context.Context, a store.MailAccount, d mailclient
 		if err := tx.UpsertMailbox(a.TenantID, a.UserID, &mb); err != nil {
 			return err
 		}
-		known, err = tx.KnownUIDLs(mb.ID)
+		known, err = tx.KnownUIDLs(a.ID)
 		return err
 	}); err != nil {
 		return st, err

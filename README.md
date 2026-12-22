@@ -951,6 +951,52 @@ Content Security Policy (`'self'` only) stays as it is. To add one, see
 
 GPL-3.0, see [LICENSE](LICENSE). Third-party components and their licenses are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+### Spam filter
+
+Every user has a spam filter of their own. It judges new mail in the inbox
+before rules run and before phones hear about it, and gives it a score of 0 to
+100 from three kinds of evidence:
+
+- **Signs of spam** that need no learning: the mail provider's own mark, a
+  failed check against forgery (SPF, DKIM, DMARC), a sender name that shows
+  another address, look-alike letters, links that lie about where they go,
+  programs as attachments and so on. A header that claims a message is clean
+  counts for nothing, since the sender may have written it.
+- **What it learned from the user:** a Bayesian filter of the words, senders
+  and linked sites in mail they marked as spam or not spam. It also learns from
+  mail in Junk and from mail read and kept, after two days (this can be turned
+  off). It never learns from its own verdicts, from rules or from AI. Words
+  count once it knows 10 messages of each kind; a sender marked as spam counts
+  at once.
+- **Who the sender is:** people the user wrote to are trusted, unless the
+  address looks forged.
+
+AI is optional: a user can have the platform's model asked about mail the
+filter is unsure of (a score of 10 up to their limit), if the platform and the
+organization allow it (*AI may judge spam*). Only those messages wait for the
+answer, for half a minute at most; the filter works without AI.
+
+**Mark as spam** is on every row of the list, in the selection bar, in the
+message and in the red SPAM button of the Android notification. Moving a
+message into or out of Junk says the same. A message marked as spam shows why.
+
+Settings and spam rules are under **Rules › Spam**: how strict the filter is,
+what happens to spam (move to Junk, keep it marked, or delete it here and on
+the server), whether it is marked as read, and what the filter learns from. A
+spam rule says that matching mail is always spam, or never; spam rules come
+before the filter.
+
+Mail that the server received before the account was added is never touched.
+POP3 has no folders, so there Junk exists only in MailDaemon. On an IMAP
+account without a Junk folder, spam stays where it is, marked.
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/v1/mail/spam` | settings, what was learned, whether AI may be used |
+| `PUT /api/v1/mail/spam` | changes the settings given; others stay |
+| `DELETE /api/v1/mail/spam/learned` | forgets what was learned |
+| `POST /api/v1/mail/messages/bulk` with type `spam` or `not_spam` | marks messages |
+
 ### Background activity (admins)
 
 Organization admins and platform admins get an **Activity** chip in the top bar.

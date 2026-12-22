@@ -27,6 +27,7 @@ import (
 	"github.com/abnormisdictum/maildaemon/internal/rules"
 	"github.com/abnormisdictum/maildaemon/internal/seal"
 	"github.com/abnormisdictum/maildaemon/internal/settings"
+	"github.com/abnormisdictum/maildaemon/internal/spamfilter"
 	"github.com/abnormisdictum/maildaemon/internal/store"
 	"github.com/abnormisdictum/maildaemon/internal/tagger"
 	"github.com/abnormisdictum/maildaemon/internal/web"
@@ -117,11 +118,17 @@ func serve() int {
 	apiServer.SetActivity(board)
 	notifier := apiServer.Notifier()
 	notifier.Activity = board
+	filter := spamfilter.New(log, st, set, worker.Kick)
+	filter.Activity = board
+	go filter.Run(ctx)
 	worker.OnStored = func(ctx context.Context, a store.MailAccount, ids []string) {
-		// Rules first, so phones hear only about mail still in the inbox.
-		engine.Process(ctx, actions.Actor{TenantID: a.TenantID, UserID: a.UserID}, ids)
-		notifier.NewMail(a.TenantID, a.UserID, ids)
-		apiServer.AnnounceNewMail(ctx, a.UserID, ids)
+		who := actions.Actor{TenantID: a.TenantID, UserID: a.UserID}
+		// Spam first, then rules, so phones hear only about good mail still in the inbox.
+		filter.Process(ctx, who, ids, func(ctx context.Context, ids []string) {
+			engine.Process(ctx, who, ids)
+			notifier.NewMail(a.TenantID, a.UserID, ids)
+			apiServer.AnnounceNewMail(ctx, a.UserID, ids)
+		})
 	}
 	worker.OnChanged = func(a store.MailAccount) {
 		apiServer.Events().Publish(a.UserID, events.Event{Type: "changed"})

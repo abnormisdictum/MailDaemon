@@ -14,6 +14,7 @@ export function messageActions(ctx) {
   const VERB = {
     seen: "marked as read", unseen: "marked as unread", star: "starred", unstar: "unstarred",
     importance: "given a new importance", tag: "tagged", untag: "untagged", delete: "deleted",
+    spam: "marked as spam", not_spam: "marked as not spam",
   };
 
   // act applies one action to a target and refreshes what changed.
@@ -37,6 +38,35 @@ export function messageActions(ctx) {
   const all = (target, test) => target.msgs && target.msgs.length && target.msgs.every(test);
 
   const toggleStar = (m) => act(one(m), { type: m.starred ? "unstar" : "star" }).catch((e) => toast(e.message, "bad"));
+
+  // ---- spam ----
+
+  const isSpam = (m) => m.spam || ctx.mailbox(m.mailbox_id)?.role === "junk";
+  // spamAction is what the spam button does to a target: in the Junk folder, and on mail marked as spam, it takes the mark back.
+  const spamAction = (target) => ((target.msgs?.length ? target.msgs.every(isSpam) : ctx.mailbox(st.view.mailbox)?.role === "junk")
+    ? { type: "not_spam", label: "Not spam", icon: "check" } : { type: "spam", label: "Mark as spam", icon: "alert-octagon-outline" });
+  const markSpam = async (target) => {
+    const { type } = spamAction(target);
+    try {
+      await act(target, { type });
+      if (target.count === 1) toast(type === "spam" ? "Marked as spam. The filter learns from it." : "Marked as not spam.");
+    } catch (e) { toast(e.message, "bad"); }
+  };
+  const spamItem = (target) => { const a = spamAction(target); return { label: a.label, icon: a.icon, action: () => markSpam(target) }; };
+
+  // senderItems make a spam rule for a sender with one click.
+  function senderItems(m) {
+    if (!m.from_address) return [];
+    const rule = (type, name) => async () => {
+      try {
+        await api("POST", "/mail/rules", { name: `${name}: ${m.from_address}`.slice(0, 100), account_id: "", enabled: true, match_all: true, stop: false,
+          conditions: [{ field: "from", op: "contains", value: `<${m.from_address}>` }], actions: [{ type }] });
+        toast("Spam rule added. You find it under Rules.");
+      } catch (e) { toast(e.message, "bad"); }
+    };
+    return [{ label: "Always spam from this sender", icon: "cancel", action: rule("spam", "Always spam") },
+      { label: "Never spam from this sender", icon: "check", action: rule("not_spam", "Never spam") }];
+  }
 
   // ---- menus ----
 
@@ -165,6 +195,7 @@ export function messageActions(ctx) {
     items.push({ label: "Importance", icon: "chevron-double-up", items: () => importanceItems(target) });
     items.push({ label: "Tags…", icon: "tag-outline", action: () => tagEditor(anchor, target) });
     if (canMove(target)) items.push({ label: "Move to", icon: "folder-move-outline", items: () => moveItems(target) });
+    items.push(spamItem(target));
     items.push("-", { label: "Delete…", icon: "delete-outline", danger: true, action: () => confirmDelete(anchor, target) });
     return items;
   }
@@ -179,6 +210,7 @@ export function messageActions(ctx) {
       { label: "Forward", icon: "share-outline", action: () => ctx.forward(m) },
       "-",
       ...targetItems(target, anchor).filter((x) => x !== "-" && !x.danger),
+      ...senderItems(m),
       "-",
       { label: `Make a rule for mail from ${m.from_address || "this sender"}`, icon: "lightning-bolt-outline", disabled: !m.from_address,
         action: () => ctx.rules({ seed: { name: `Mail from ${m.from_name || m.from_address}`,
@@ -190,7 +222,8 @@ export function messageActions(ctx) {
     ].filter(Boolean);
   }
 
-  return { act, one, toggleStar, importanceItems, moveItems, canMove, tagEditor, confirmDelete, targetItems, messageItems };
+  return { act, one, toggleStar, importanceItems, moveItems, canMove, tagEditor, confirmDelete, targetItems, messageItems,
+    isSpam, spamAction, markSpam, spamItem, senderItems };
 }
 
 // importanceIcon shows a message's importance, when it is not normal.

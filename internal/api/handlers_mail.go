@@ -683,8 +683,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// actor is the signed-in user, deciding about messages by hand.
 func actor(p *principal) actions.Actor {
-	return actions.Actor{TenantID: p.User.TenantID, UserID: p.User.ID}
+	return actions.Actor{TenantID: p.User.TenantID, UserID: p.User.ID, ByHand: true}
 }
 
 // updateMessageRequest changes a message; fields left out stay as they are.

@@ -147,7 +147,7 @@ export async function mailView(main) {
   // changed runs after an action: the list and folders are reloaded, and the
   // open message is redrawn, or closed if it left the view.
   ctx.changed = async (target, action) => {
-    const gone = action.type === "move" || action.type === "delete";
+    const gone = ["move", "delete", "spam", "not_spam"].includes(action.type);
     if (gone || target.filter) list.clearSelection();
     const touched = st.open && (target.filter || target.ids.includes(st.open.id));
     if (touched && gone) ctx.closeReader();

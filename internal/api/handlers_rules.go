@@ -328,6 +328,7 @@ func (s *Server) runOnExisting(r *http.Request, rule *rules.Rule, scope *store.M
 		return nil, err
 	}
 	who := actor(current(r))
+	who.ByHand = false // the rule decides, not the user about each message
 	out := &rules.Outcome{Matched: pv.Matched, Errors: []string{}}
 	queued := false
 	for _, id := range pv.ids {

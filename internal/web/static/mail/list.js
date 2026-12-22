@@ -272,6 +272,7 @@ export function messageList(ctx) {
       iconButton("chevron-double-up", "Importance", (e) => menu(e.currentTarget, a.importanceItems(target)), { cls: "ghost" }),
       iconButton("tag-outline", "Tags", (e) => a.tagEditor(e.currentTarget, target), { cls: "ghost" }),
       a.canMove(target) ? iconButton("folder-move-outline", "Move to folder", (e) => menu(e.currentTarget, a.moveItems(target)), { cls: "ghost" }) : null,
+      iconButton(a.spamAction(target).icon, a.spamAction(target).label, () => a.markSpam(target), { cls: "ghost" }),
       iconButton("delete-outline", "Delete", (e) => a.confirmDelete(e.currentTarget, target), { cls: "ghost danger" }),
       iconButton("dots-vertical", "More actions", (e) => menu(e.currentTarget, [
         allLoaded && !st.selAll && st.total > st.messages.length
@@ -300,6 +301,10 @@ export function messageList(ctx) {
     const star = h("button", { type: "button", class: "row-star" + (m.starred ? " on" : ""),
       title: m.starred ? "Remove the star" : "Star", "aria-label": m.starred ? "Remove the star" : "Star", "aria-pressed": String(m.starred),
       onclick: () => ctx.actions.toggleStar(m) }, icon(m.starred ? "star" : "star-outline", { size: 18 }));
+    const target = { ids, count: n, msgs: thread ? thread.messages : [m] };
+    const spam = ctx.actions.spamAction(target);
+    const spamButton = h("button", { type: "button", class: "row-spam" + (spam.type === "spam" ? "" : " undo"), title: spam.label,
+      "aria-label": spam.label, onclick: () => ctx.actions.markSpam(target) }, icon(spam.icon, { size: 18 }));
     const tags = m.tags || [];
     const el = h("div", { role: "listitem", "data-id": m.id,
       class: "row" + ((thread ? thread.messages.some((x) => !x.seen) : !m.seen) ? " unseen" : "") + (child ? " child" : "")
@@ -314,14 +319,15 @@ export function messageList(ctx) {
       h("span", { class: "row-from" }, sender(m)),
       thread ? threadCount(thread) : null,
       h("span", { class: "row-date" }, st.filter.sort.startsWith("size") ? fmtSize(m.size) : fmtShort(m.date))),
-    h("div", { class: "row-subject" }, importanceIcon(m.importance), h("span", { class: "row-subject-text" }, subjectOf(m)),
+    h("div", { class: "row-subject" }, importanceIcon(m.importance),
+      m.spam ? h("span", { class: "badge bad" }, "Spam") : null, h("span", { class: "row-subject-text" }, subjectOf(m)),
       m.has_attachments ? icon("attachment", { size: 16, cls: "muted", label: "Has attachments" }) : null),
     h("div", { class: "row-snippet" }, m.snippet),
-    tags.length ? h("div", { class: "row-tags" }, tags.map((t) => tagChip(t))) : null));
+    tags.length ? h("div", { class: "row-tags" }, tags.map((t) => tagChip(t))) : null), spamButton);
     el.addEventListener("contextmenu", (e) => {
       // A right-click on a selected message acts on the whole selection.
       if (checked && selectedCount() > 1) contextMenu(e, ctx.actions.targetItems(selection(), el));
-      else if (thread) contextMenu(e, ctx.actions.targetItems({ ids, count: n, msgs: thread.messages }, el));
+      else if (thread) contextMenu(e, ctx.actions.targetItems(target, el));
       else contextMenu(e, ctx.actions.messageItems(m, el));
     });
     // On a touch screen a long press selects, as in phone mail apps; the

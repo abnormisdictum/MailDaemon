@@ -129,13 +129,13 @@ type PushMessage struct {
 }
 
 // NewInboxMail returns, of the given messages, those a phone should hear
-// about: still in an inbox (rules may have moved them), unread, and
+// about: still in an inbox (rules may have moved them), unread, not spam, and
 // received in the last day, so downloading an old mailbox notifies nothing.
 // Newest first.
 func (t *Tx) NewInboxMail(userID string, ids []string) ([]PushMessage, error) {
 	rows, err := t.query(`SELECT m.id, m.account_id, a.name, m.from_name, m.from_address, m.subject, m.importance > 0 OR m.starred
 		FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id JOIN mail_accounts a ON a.id = m.account_id
-		WHERE m.user_id = $1 AND m.id = ANY($2) AND b.role = 'inbox' AND NOT m.seen
+		WHERE m.user_id = $1 AND m.id = ANY($2) AND b.role = 'inbox' AND NOT m.seen AND NOT m.spam
 			AND m.sort_date BETWEEN now() - interval '1 day' AND now() + interval '1 day'
 		ORDER BY m.sort_date DESC`, userID, pq.Array(ids))
 	if err != nil {

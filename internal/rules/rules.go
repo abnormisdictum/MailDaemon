@@ -46,12 +46,22 @@ var Fields = map[string][]string{
 
 var textOps = []string{"contains", "not_contains", "is", "is_not", "starts_with", "ends_with"}
 
+// spamAction reports an action that says whether mail is spam.
+func spamAction(t string) bool { return t == "spam" || t == "not_spam" }
+
 // Rule is a parsed rule.
 type Rule struct {
 	store.Rule
 	Conds []Condition      `json:"-"`
 	Acts  []actions.Action `json:"-"`
 }
+
+// Spam reports a spam rule: one that says whether mail is spam, and does
+// nothing else. The spam filter asks these first; the engine leaves them out.
+func (r *Rule) Spam() bool { return len(r.Acts) == 1 && spamAction(r.Acts[0].Type) }
+
+// IsSpam is a spam rule's answer for the mail it matches.
+func (r *Rule) IsSpam() bool { return r.Acts[0].Type == "spam" }
 
 // Error is an invalid rule; its message is for the user.
 type Error struct{ Msg string }
@@ -136,6 +146,9 @@ func (r *Rule) Validate() error {
 	for i := range r.Acts {
 		if err := r.Acts[i].Validate(); err != nil {
 			return fail("%s", err.Error())
+		}
+		if spamAction(r.Acts[i].Type) && len(r.Acts) > 1 {
+			return fail("A spam rule says only whether mail is spam. Make another rule for other actions.")
 		}
 	}
 	r.Conditions, _ = json.Marshal(r.Conds)
@@ -337,7 +350,7 @@ func (e *Engine) Process(ctx context.Context, who actions.Actor, ids []string) {
 			continue
 		}
 		r, err := Parse(sr)
-		if err != nil {
+		if err != nil || r.Spam() {
 			continue
 		}
 		rules = append(rules, r)
