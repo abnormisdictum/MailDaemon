@@ -12,3 +12,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: docker-compose
+    directories: [/, /deploy/ha]
+    schedule:
+      interval: weekly
+    ignore:
+      # Another PostgreSQL or Debian release needs the stored data converted.
+      - dependency-name: pgvector/pgvector
+      # A running cluster moves to a new etcd line one step at a time, by hand.
+      - dependency-name: "*etcd*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

@@ -95,6 +95,14 @@ docker compose start app
 
 When you change the database image to another Debian release, do this again.
 
+A new database image can also bring a new pgvector. The database keeps using the version it was created with until you update it, as the superuser because the app's role may not:
+
+```
+docker compose exec db psql -U postgres -d maildaemon -c 'ALTER EXTENSION vector UPDATE' -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+```
+
+With `deploy/ha`, run the same `psql` command on the primary only; the standby follows.
+
 ## Security model of the deployment
 
 | | app | db |

@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres: # integration tests; the tests create their own databases and role
-        image: pgvector/pgvector:pg18
+        image: pgvector/pgvector:pg18-trixie
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
